@@ -137,14 +137,18 @@ A segmentation that splits a scan (a `TimeBlocks` shorter than the scans,
 `PerIntegration`) asks for values the search does not measure and is
 rejected, as is a dispersion (`Dispersion`).
 
-A phase is fit only split in frequency. Each baseline also carries a source
-phase per scan and feed pair, the same in every segment, which absorbs a
-constant added to every segment of one station's feed. The closure fixes that
-constant per scan: the first feed's phases sum to zero over the segments, and
-each other feed's differences from the first have zero circular mean. The
-band-wide phase is left with the source, for [`Adhoc`](@ref) or
-self-calibration. Searching each spectral window of a scan
-on its own, a per-window delay and phase beside a band-wide rate is
+A phase is fit only split in frequency, and needs a `PinAntenna` gauge. Each
+baseline also carries a source phase per scan and feed pair, the same in every
+segment, which absorbs a constant added to every segment of one station's
+feed. The closure fixes what the detections leave free by explicit rules:
+across stations, the gauge's reference station is zero (a delay or rate may
+instead sum to zero, `ZeroSumPhase`); within a station, its first feed's
+phases have zero circular mean over the segments, and each other feed's
+differences from the first have zero circular mean; a feed offset no detection
+relates is zero. A direction no rule fixes is an error. The band-wide phase is
+left with the source, for [`Adhoc`](@ref) or self-calibration. Searching each
+spectral window of a scan on its own, a per-window delay and phase beside a
+band-wide rate is
 
 ```julia
 scan_window(ms) = map(l -> (; l..., window = XRadio.spectralwindow(ms)), ByScan()(ms))
@@ -155,14 +159,17 @@ model = GainModel(; phase = (;
     rate = GainComponent(Rate(); Ti = PerScan(), Feed = SharedFeeds()),
     phase = GainComponent(ConstantTerm(); Ti = PerScan(), Frequency = PerSpectralWindow(), Feed = PerFeed()),
 ))
-sol = fit(FringeClosure(; model), dets)
+sol = fit(FringeClosure(; model, gauge = PinAntenna("A1", "A2")), dets)
 ```
 
-The phases are solved after the delays and rates, as what those leave at each
-detection's reference frequency and epoch.
+Delays, rates and phases are solved together, so the model decides what each
+learns from: window phases free every scan absorb the phase change across
+windows, while window phases fixed over the track (`Ti = GlobalTime()`) leave
+it to a band-wide delay.
 
-The solution's info holds `ncomp`, the number of fringe groups the detections
-form, and the `(station, feed, scan)` triples no accepted detection constrains
+The solution's info holds `ncomp`, the number of free directions the accepted
+delay detections leave (one per fringe group, plus one per offset between
+feeds that no detection relates), and the `(station, feed, scan)` triples no accepted detection constrains
 (`flagged_ant`, `flagged_feed`, `flagged_scan`), which [`calibrate!`](@ref)
 flags.
 """
@@ -172,8 +179,23 @@ Base.@kwdef struct FringeClosure{M <: GainModel, C <: Fring.Stationization, G <:
     gauge::G = ZeroSumPhase()
     function FringeClosure(model::M, closure::C, gauge::G) where {M, C, G}
         _check_solver_gauge(gauge, model)
+        _check_closure_gauge(gauge, model)
         return new{M, C, G}(model, closure, gauge)
     end
+end
+
+# A phase's free directions are fixed against a reference station; a delay's or
+# rate's against one or by a zero sum.
+function _check_closure_gauge(gauge, model::GainModel)
+    for (_, tree) in _antenna_variants(model)
+        for path in Calibration._leaf_paths(tree.phase)
+            comp = foldl(getindex, path; init = tree.phase)
+            g = Calibration._gauge_for(gauge, (:phase, path...))
+            ok = comp.term isa ConstantTerm ? g isa PinAntenna : g isa Union{PinAntenna, ZeroSumPhase}
+            ok || throw(Fring._closure_gauge_error((:phase, path...), g, comp.term isa ConstantTerm ? "phase" : "delay or rate"))
+        end
+    end
+    return nothing
 end
 
 # One search per scan yields one delay and rate per scan, written to the
@@ -214,14 +236,18 @@ function StatsAPI.fit(c::FringeClosure, dets::AbstractVector; exec::ExecutionCon
     blocks = per_scan ? collect(values(by_scan)) : [collect(eachindex(scans))]
     results = _scheduled_map(blocks, ones(Int, length(blocks)); executor = outer_executor(exec)) do ks
         block = scans[ks]
-        ncomp, covered, unlinked, fits = Fring.solve_antenna_systems!(θ, block, stageB, geom.antennas; gauge, opts = c.closure, geom.times, geom.scan_of_time)
+        ncomp, covered, unlinked, fits, unsettled = Fring.solve_antenna_systems!(θ, block, stageB, geom.antennas; gauge, opts = c.closure, geom.times, geom.scan_of_time)
         scan_name(si) = geom.scan_names[geom.scan_of_time[Fring._scan_ti(block[si])]]
         (;
             ncomp, fits, flags = Fring.unconstrained_flags(block, covered, geom),
             unlinked = Tuple{Symbol, String}[(kind, scan_name(si)) for (kind, si) in unlinked],
+            unsettled = String[scan_name(si) for si in unsettled],
         )
     end
     _warn_unlinked(reduce(vcat, (r.unlinked for r in results)))
+    moving = sort!(unique(reduce(vcat, (r.unsettled for r in results))))
+    isempty(moving) || @warn "FringeClosure: phase rows of scans $(join(moving, ", ")) still moved by a " *
+        "turn after $(Fring._MAX_UNWRAP_SOLVES) solves; their last solution is kept"
     flags = reduce(vcat, (r.flags for r in results))
     info = (; nscan = length(by_scan), ncomp = sum(r.ncomp for r in results), Fring.flag_table(flags)...)
     em = mapreduce(r -> r.fits, merge, results)
@@ -271,11 +297,11 @@ end
 # (station, feed) has that the station values more likely do not explain, with
 # their median offset from the solution as that station sees it.
 function _warn_em(em, geom, dets)
+    all(fit -> fit.converged, values(em)) || @warn "FringeClosure: the closure's EM did not converge; raise " *
+        "`Stationization(; max_em_iterations)`"
     for (kind, fit) in em
-        fit.converged || @warn "FringeClosure: the $kind solve's EM did not converge; raise " *
-            "`Stationization(; max_em_iterations)`"
         isempty(fit.outliers) && continue
-        unit, scale = kind === :delay ? ("ns", 1.0e9) : ("mHz", 1.0e3)
+        unit, scale = kind === :delay ? ("ns", 1.0e9) : kind === :rate ? ("mHz", 1.0e3) : ("deg", 180 / π)
         offsets = Dict{Tuple{String, Int, Bool}, Vector{Float64}}()
         for r in fit.outliers, (st, f, sign) in ((r.sta_a, r.feed_a, 1), (r.sta_b, r.feed_b, -1))
             push!(get!(offsets, (geom.antennas[st], f, r.feed_a == r.feed_b), Float64[]), sign * scale * r.residual)
@@ -355,7 +381,7 @@ function _warn_unlinked(unlinked)
     end
     lines = ["scan $scan: $(join(sort!(unique(kinds)), ", "))" for (scan, kinds) in sort!(collect(byscan); by = first)]
     @warn "FringeClosure: no accepted detection relates different feeds of a fringe group, so the " *
-        "offset between its feeds is not measured; the gauge sets it to zero at its preferred antenna. " *
+        "offset between its feeds is not measured; it is set with the other free directions, by the gauge. " *
         "Detections relating different feeds (`fringe_detections`) or `closure.pfa_max` decide this.\n" *
         join(lines, "\n")
     return nothing

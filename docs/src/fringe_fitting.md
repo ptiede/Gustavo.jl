@@ -382,9 +382,23 @@ baseline ``(a,b)`` and correlation product ``p`` with feeds ``(f_a, f_b)``,
 \dot r^p_{ab} = \dot r_{a,f_a} - \dot r_{b,f_b},
 ```
 
-so each observable gives a linear system ``M x = y`` on a graph of
-``2 n_\mathrm{ant}`` nodes, whose rows are ``e_i - e_j``. Each system is solved
-by weighted least squares.
+and the phase measured at the detection's reference frequency ``\nu`` and
+epoch ``t`` is
+
+```math
+\varphi^p_{ab} = \Phi_{a,f_a} - \Phi_{b,f_b} + \psi^p_{ab},
+\qquad
+\Phi_{a,f} = \phi_{a,f} + 2\pi\tau_{a,f}(\nu - \nu_0) + 2\pi\dot r_{a,f}(t - t_0),
+```
+
+with ``\psi^p_{ab}`` the source's phase on that baseline and product and
+``\nu_0``, ``t_0`` the model's references. The model's components are the
+unknowns, and each enters every row it moves: a delay its delay rows with
+coefficient one and its phase rows with ``2\pi(\nu - \nu_0)``, a rate its
+rate rows and, with ``2\pi(t - t_0)``, its phase rows, and a constant phase
+its phase rows alone. Every row of every observable goes into one weighted
+least-squares system. Phase rows are present when the model has a constant
+phase (see [Phase per frequency segment](@ref fringe-window-phase)).
 
 ### Row weights
 
@@ -448,40 +462,51 @@ follows from the model's feed tying; no product is treated as a special case.
 
 ### Gauge freedom
 
-The rows ``e_i - e_j`` annihilate any vector constant on a connected component
-of the graph, so ``M`` has a null space of dimension equal to the number of
-components and the system is rank-deficient. One constraint row per component
-is supplied by the fit's `gauge`, an
-[`AbstractGauge`](@ref Gustavo.Calibration.AbstractGauge):
-[`PinAntenna`](@ref Gustavo.Calibration.PinAntenna) sets one node to zero, and
-[`ZeroSumPhase`](@ref Gustavo.Calibration.ZeroSumPhase) constrains the mean
-of the nodes to zero.
+The rows leave some directions of the unknowns free: a shift common to every
+station of a component, a constant on every segment of one station's feed that
+the source phases absorb, and any combination the model's own components make
+redundant, such as two feed-2 delays that every detection sees only as their
+sum. A free direction changes no row, so it changes no gauge-invariant
+quantity: baseline differences, closure phases and the applied calibration are
+unaffected. It does determine which per-station values are reported, and hence
+whether values from different scans are comparable.
 
-When a station's value is a sum of several components, such as a per-scan
-delay plus a feed-2 offset, the components are formed per model column: a
-detection links each column to the same component's column at the other
-station. A component receives a constraint row when shifting all of its
-columns by a constant leaves every accepted detection unchanged. Per-scan
-columns therefore give one constraint per scan, even when a column spanning
-scans (a track-global feed-2 offset) couples them, and a feed-2 offset receives
-its own constraint only when no accepted detection relating different feeds
-determines it. Under `PinAntenna` the reference station then reads zero in
-every scan, and its feed-2 offset reads zero when the data carry no such
-products. A freedom that moves columns of several components together, as when
-a station's feed order differs from the reference's and no accepted detection
-relates different feeds, is fixed by setting one (station, feed) value to
-zero, at the gauge's preferred station where it can. Whenever a fringe group's
-feeds are not linked by an accepted detection, so that the offset between them
-is set by the gauge rather than measured, the fringe closure warns, naming the
-scans.
-Any other
-undetermined combination of columns, such as two feed-2 offsets that every
-detection sees only as their sum, is an error.
+The closure finds the free directions from the structure of the rows alone, by
+a rank-revealing sparse QR of the unweighted rows, and solves with the unknowns
+the QR leaves out held at zero. It then fixes each free direction by an
+explicit rule, applied in this order, each where it moves a direction that
+neither the data nor an earlier rule fix:
 
-The constraint changes no gauge-invariant quantity: baseline differences,
-closure phases and the applied calibration are unaffected. It does determine
-which per-station values are reported, and hence whether values from different
-scans are comparable.
+1. Across the stations accepted detections connect, per component, feed and
+   segment, the fit's `gauge`, an
+   [`AbstractGauge`](@ref Gustavo.Calibration.AbstractGauge):
+   [`PinAntenna`](@ref Gustavo.Calibration.PinAntenna) sets feed 1 of its first
+   listed station present to zero, else of the best-observed station, the one
+   whose accepted detections carry the most weight;
+   [`ZeroSumPhase`](@ref Gustavo.Calibration.ZeroSumPhase) sets the sum over
+   the stations to zero. A phase component needs `PinAntenna`: a phase's sum
+   would be circular, and a circular sum over the stations in each segment
+   cannot in general hold together with rule 3's circular mean over each
+   station's segments, while a reference station's zeros satisfy both. Only
+   stations an accepted detection measures take part, so a station seen only
+   by detections below threshold, which is flagged, does not set the others,
+   and a detection below threshold never joins two groups.
+2. Within a station, per feed: a delay or rate split in frequency sums to zero
+   over its frequency segments, then one split in time sums to zero over its
+   time segments. Where two components trade against each other, the coarser
+   one carries the shared part.
+3. Within a station, per phase component and time segment: its first feed's
+   phases have zero circular mean over the frequency segments, and each other
+   feed's differences from the first have zero circular mean (see
+   [Phase per frequency segment](@ref)).
+4. A feed's offset from feed 1 that no detection relates is zero, at the
+   gauge's reference stations first.
+
+A free direction no rule fixes is an error naming the stations and components
+it moves. Under `PinAntenna` the reference station reads zero in every scan.
+Whenever a fringe group's feeds are not linked by an accepted delay or rate
+detection, so that the offset between them is set by rule 4 rather than
+measured, the fringe closure warns, naming the scans.
 
 [`ByComponent`](@ref Gustavo.Calibration.ByComponent) chooses a gauge per
 model component, by the component names of the model (those a solution lists,
@@ -493,9 +518,10 @@ sol = fit(FringeClosure(; gauge), fit(FringeSearch(), ps))
 ```
 
 `FringeClosure` rejects a name its model does not have, listing the components
-it does have.
+it does have, a gauge other than `PinAntenna`, `ZeroSumPhase` and
+`ByComponent`, and a phase component whose gauge is not `PinAntenna`.
 
-A new convention subtypes `AbstractGauge`. Each freedom reaches it as a
+A new convention for the bandpass and adhoc solves subtypes `AbstractGauge`. Each freedom reaches it as a
 [`GaugeFreedom`](@ref Gustavo.Calibration.GaugeFreedom): its nodes and, per
 node, the station, feed, scan, component path and observable (`:delay`,
 `:rate` or `:phase`), with the shift direction and the row weight on each node.
@@ -536,7 +562,10 @@ size of the system. [`antenna_closure_residuals`](@ref) reports the residuals
 that remain.
 
 Stations the solve does not constrain retain ``\theta = 0``, the identity gain.
-They are reported as uncovered and are to be flagged on that basis.
+They are reported as uncovered and are to be flagged on that basis. The
+solution's `ncomp` is the number of directions the accepted delay detections
+leave free: one per fringe group, plus one per offset between feeds that no
+detection relates.
 
 Where the solve is scan-local, every block is re-measured at the delay and rate
 predicted by the solution, without a threshold. A station within the fringe
@@ -550,22 +579,36 @@ A component split in frequency (`PerSpectralWindow`, `FreqGroups`) takes each
 detection in the segment its searched channels fall in, so each segment is
 searched on its own, for example by grouping each scan's spectral windows
 apart. A detection whose channels span several segments of a component is an
-error. A `Delay` or `Rate` so split gives each segment its own rows. A
-`ConstantTerm` phase is fit only so split: one across the band is rejected.
+error. A `Delay` or `Rate` so split gives each segment its own columns. A
+`ConstantTerm` phase is fit only so split: one across the band is rejected,
+since the source phase absorbs it.
 
-The phase row of a detection in segment ``s`` is what remains of the measured
-phase after the station delays and rates, evaluated at the detection's
-reference frequency and epoch:
+The phase row of a detection in segment ``s``, at the detection's reference
+frequency ``\nu_s`` and epoch, is
 
 ```math
-\varphi^{p,s}_{ab} = \phi_{a,f_a,s} - \phi_{b,f_b,s} + \psi^{p}_{ab},
+\varphi^{p,s}_{ab} = \Phi_{a,f_a,s} - \Phi_{b,f_b,s} + \psi^{p}_{ab},
 ```
 
-with ``\psi^p_{ab}`` a source phase per scan, baseline and feed pair that every
-segment shares, in any polarization basis. A constant added to every segment
-of one station's feed trades against ``\psi``. The closure fixes it per
-(station, scan): the first feed's phases sum to zero over the segments, and
-each other feed ``f`` satisfies
+with ``\Phi`` the station phase every component gives there and ``\psi^p_{ab}``
+a source phase per scan, baseline and feed pair that every segment shares, in
+any polarization basis. A delay so enters each segment's phase row at
+``2\pi\tau(\nu_s - \nu_0)``, so the phase change across segments measures it
+unless the model gives the segments' phases the freedom to absorb it. What
+each parameter learns from is therefore set by the time structure of the
+segment phases:
+
+- phases free every scan (`Ti = PerScan()`) absorb the change across segments,
+  and a delay comes from the slope inside each segment alone;
+- phases held over the track (`Ti = GlobalTime()`) leave the change to a
+  band-wide delay per scan, the multiband delay;
+- phases per scan under a prior along time (`OUPrior`, `RandomWalkPrior`) fall
+  between the two.
+
+A constant added to every segment of one station's feed trades against
+``\psi``. The closure sets it (see [Gauge freedom](@ref)) so the first feed's
+phases have zero circular mean over the segments, and each other feed ``f`` so
+that
 
 ```math
 \arg \sum_s e^{i(\phi_{a,f,s} - \phi_{a,1,s})} = 0,
@@ -576,12 +619,14 @@ does not jump between scans. The band-wide station phase stays with the source,
 for [`Adhoc`](@ref Gustavo.Adhoc) or self-calibration. The row weight is
 ``1/\sigma_\varphi^2`` with the systematic floor `systematic_phase`.
 
-The phases are solved after the delays and rates and, unless a prior along
-time or an [`OutlierMixture`](@ref) ties scans, one scan at a time. Before the
-solve each row is moved by whole turns to lie within ``\pi`` of a
-starting solution built from the heaviest detections. A source phase that only
-detections above the threshold reach is still measured by them, and is not
-treated as a gauge freedom.
+Unless a column spanning scans, a prior along time or an
+[`OutlierMixture`](@ref) ties them, the scans are solved one at a time. Before
+the solve each phase row is moved by whole turns to lie within ``\pi`` of a
+start: the delay and rate rows' solution for the delays and rates, and for
+the phases one built from the heaviest detections by averaging unit phasors
+around the array. After the solve, rows still more than ``\pi`` from it are
+moved and the system solved again, until none moves; after 10 solves the last
+solution is kept and the fit warns, naming the scans.
 
 A (station, feed) segment that no accepted detection constrains is flagged in
 that segment's spectral window alone: the flag table carries the window in
@@ -599,12 +644,29 @@ model = GainModel(; phase = (;
     rate = GainComponent(Rate(); Ti = PerScan(), Feed = SharedFeeds()),
     phase = GainComponent(ConstantTerm(); Ti = PerScan(), Frequency = PerSpectralWindow(), Feed = PerFeed()),
 ))
-sol = fit(FringeClosure(; model), dets)
+sol = fit(FringeClosure(; model, gauge = PinAntenna("A1", "A2")), dets)
 ```
 
 This calibrates the instrumental phase between windows from the source itself,
-in place of phase-calibration tones. Being fit to the same data, the window
-phases absorb a small part of the noise.
+in place of phase-calibration tones. Being fit to the same data every scan, the
+window phases absorb a small part of the noise, and the delays come from the
+slope inside each window. With the window delays and phases held over the
+track beside a band-wide delay per scan,
+
+```julia
+model = GainModel(; phase = (;
+    mbd = GainComponent(Delay(); Ti = PerScan(), Feed = SharedFeeds()),
+    delay = GainComponent(Delay(); Ti = GlobalTime(), Frequency = PerSpectralWindow(), Feed = PerFeed()),
+    rate = GainComponent(Rate(); Ti = PerScan(), Feed = SharedFeeds()),
+    phase = GainComponent(ConstantTerm(); Ti = GlobalTime(), Frequency = PerSpectralWindow(), Feed = PerFeed()),
+))
+```
+
+the band-wide delay comes from the phase change across the windows. A
+band-wide delay constant over the track is then free against the window
+delays; the closure sets each station's window delays to sum to zero over the
+windows (rule 2 of [Gauge freedom](@ref)), so the band-wide delay carries it,
+and its change from scan to scan is the measurement.
 
 ## Adhoc
 
@@ -759,9 +821,9 @@ are in `sol.info.priors`.
 [`OutlierMixture`](@ref Gustavo.Fring.OutlierMixture) replaces the robust
 loss with a model of the detections: each is explained by the station values,
 with its noise variance plus a floor `s_c²`, or it is not, at probability `π_c`,
-with a value spread evenly over its search window. The class `c` is whether
-the detection relates the same feed index on its two stations or different
-ones, so a population of cross-hand detections that a leaked fringe moves, or
+with a value spread evenly over its search window, or the whole turn for a
+phase. The class `c` is the row's observable and whether the detection relates
+the same feed index on its two stations or different ones, so a population of cross-hand detections that a leaked fringe moves, or
 that source polarization structure biases, is separated from the parallel hands
 without naming either. The same EM estimates `s_c` and `π_c`
 (`sol.info.mixture`). No detection is removed: one more likely unexplained than

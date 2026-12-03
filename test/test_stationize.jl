@@ -169,13 +169,12 @@ end
     layout = perfeed_scan_layout(nant)
     scans = (FR.detection_stack(D32, named(bl), pols; ti = 1, SCAN_SPREAD...),)
     index = Dict(n => i for (i, n) in pairs(ANTENNAS))
-    for (T, kind, plan) in ((Float32, :delay, layout.plans[1]), (Float64, :rate, layout.plans[2]))
-        # The EM's results exist only when it runs.
-        r = @inferred Tuple{Int, NamedTuple, Dict{Int, T}, Set{Int}, Set{Int}, Union{Nothing, NamedTuple}} FR._solve_kind_cols!(
-            zeros(layout.nθ), scans, [plan], index, PinAntenna(1),
-            FR.Stationization(eltype = T), Val(kind), nothing,
+    for T in (Float32, Float64)
+        r = FR._solve_joint!(
+            zeros(layout.nθ), scans, [(layout.plans[1], :delay), (layout.plans[2], :rate)], index, PinAntenna(1),
+            FR.Stationization(eltype = T), nothing,
         )
-        @test r[3] isa Dict{Int, T}
+        @test r.solved isa Dict{Int, T}
     end
 end
 
@@ -304,10 +303,7 @@ end
     @test r.rate < 1.0e-15
 end
 
-@testset "Stationize: a reference-free component pins its best-observed node" begin
-    # With no reference node to pin, the gauge falls to the node carrying the most
-    # row weight, so the zero sits on the best-observed station rather than
-    # wherever the node numbering happens to start.
+@testset "Stationize: with no listed reference present, the best-observed station is pinned" begin
     nant = 5
     absent_ref = 5
     bl = all_baselines(4)
@@ -316,16 +312,11 @@ end
     τ = 1.0e-9 .* randn(rng, nant, 2)
     D0 = inject_detections(bl, pols, τ, zeros(nant, 2); snr = 100.0)
 
-    # The pin is imposed as a constraint row, so the gauge zero is zero to solver
-    # precision against a ~ns signal, not bit-exactly.
-    gauge_zero(m) = argmin(abs.(@view m[1:4, :]))
-
-    # Uniform weights: the tie resolves to the lowest node, i.e. station 1 feed 1.
+    # Equal weights: the lowest-numbered station.
     uniform = stationize(D0, bl, pols, nant; gauge = PinAntenna(absent_ref))
-    @test gauge_zero(uniform.delay) == CartesianIndex(1, 1)
-    @test abs(uniform.delay[1, 1]) < 1.0e-15
+    @test abs(uniform.delay[1, 1]) < 1.0e-20
 
-    # Station 3 observed far more strongly: the pin moves to it.
+    # Station 3 observed far more strongly.
     D = copy(D0)
     for bi in eachindex(bl), p in eachindex(pols)
         3 in bl[bi] || continue
@@ -333,10 +324,40 @@ end
         D[bi, p] = FR.Detection{Float64}((d.delay, d.rate, d.phase, d.amp, 1.0e4, 0.0, true))
     end
     strong = stationize(D, bl, pols, nant; gauge = PinAntenna(absent_ref))
-    @test gauge_zero(strong.delay) == CartesianIndex(3, 1)
-    @test abs(strong.delay[3, 1]) < 1.0e-15
-    # Regauging is all that changed: baseline differences are untouched.
+    @test abs(strong.delay[3, 1]) < 1.0e-20
     @test recon_residuals(D, strong, bl, pols).delay < 1.0e-20
+end
+
+@testset "Stationize: a station seen only below threshold does not move the others" begin
+    nant = 5
+    bl = all_baselines(nant)
+    pols = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    τ = 1.0e-9 .* randn(MersenneTwister(0x5ee1), nant, 2)
+    D = inject_detections(bl, pols, τ, zeros(nant, 2); snr = 100.0)
+    for bi in eachindex(bl), p in eachindex(pols)
+        nant in bl[bi] || continue
+        d = D[bi, p]
+        D[bi, p] = FR.Detection{Float64}((d.delay, d.rate, d.phase, d.amp, d.snr, 0.5, true))
+    end
+    sol = stationize(D, bl, pols, nant; gauge = ZeroSumPhase())
+    @test !any(sol.covered[nant, :])
+    @test abs(sum(sol.delay[1:(nant - 1), 1])) < 1.0e-18
+end
+
+@testset "Stationize: a detection below threshold does not join two fringe groups" begin
+    nant = 5
+    bl = [(1, 2), (1, 3), (2, 3), (4, 5), (3, 4)]
+    pols = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    τ = 1.0e-9 .* randn(MersenneTwister(0x0f1), nant, 2)
+    D = inject_detections(bl, pols, τ, zeros(nant, 2); snr = 100.0)
+    for p in eachindex(pols)
+        d = D[end, p]
+        D[end, p] = FR.Detection{Float64}((d.delay, d.rate, d.phase, d.amp, d.snr, 0.5, true))
+    end
+    sol = stationize(D, bl, pols, nant; gauge = PinAntenna(1))
+    @test abs(sol.delay[1, 1]) < 1.0e-20
+    @test abs(sol.delay[4, 1]) < 1.0e-20
+    @test all(sol.covered)
 end
 
 @testset "Stationize: pfa_max decides which detections are real" begin
@@ -892,16 +913,15 @@ end
     As = FR.sparse([-1.0 1.0 0.0; 0.0 -1.0 1.0])
     w = [1.0e12, 1.0e-6]
     rows = (; val = [2.0, 3.0], prior = (; M = FR.spzeros(0, 3), rhs = Float64[]))
-    basis = FR._gauge_basis([1.0 0.0 0.0], [0.0])
-    x, F = FR._gauge_solve(As, w, rows, basis)
+    x, F, Z = FR._pinned_solve(As, w, rows, [2, 3])
     @test x ≈ [0.0, 2.0, 5.0]
-    cov = FR._covariance(F, basis.Z)
+    cov = FR._covariance(F, Z)
     @test cov(2, 2) ≈ 1.0e-12
     @test cov(3, 3) ≈ 1.0e6 + 1.0e-12
     @test cov(2, 3) ≈ 1.0e-12
 
     # Station 3 reached by no row.
-    @test_throws "the system does not determine every unknown" FR._gauge_solve(
-        As[1:1, :], w[1:1], merge(rows, (; val = [2.0])), basis
+    @test_throws "the system does not determine every unknown" FR._pinned_solve(
+        As[1:1, :], w[1:1], merge(rows, (; val = [2.0])), [2, 3]
     )
 end

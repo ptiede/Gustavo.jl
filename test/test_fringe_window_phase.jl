@@ -97,10 +97,11 @@ end
     @test _window_spread(phasors) < 0.02
     @test minimum(minimum(last, ws) for ws in values(phasors)) > 0.99
 
-    # Each station's first feed has phases summing to zero over a scan's windows.
+    # Each station's first feed has phases of zero circular mean over a scan's
+    # windows.
     ph = only(c for c in sol.components if last(c.path) === :phase).params
     x = parent(ph[Feed = At(1)])
-    @test maximum(abs, sum(x; dims = dimnum(ph[Feed = At(1)], Frequency))) < 1.0e-8
+    @test maximum(abs, angle.(sum(cis.(x); dims = dimnum(ph[Feed = At(1)], Frequency)))) < 1.0e-8
 
     # An inter-feed delay held over the track couples the scans' delays; their
     # phases are still solved scan by scan.
@@ -161,11 +162,88 @@ end
     @test sort(flagged) == [("A3", "band_2")]
 end
 
-@testset "fringe closure: a source phase only weak rows measure is theirs, not the gauge's" begin
-    # Rows over nodes 1 and 2, the first accepted, each with its own source
-    # phase (3, 4). Were the second row free to drop, node 4 would read as a
-    # freedom for the gauge, and a pin meant for it could land on a station.
-    rows = (; A = [[1], [1]], B = [[2], [2]], extra = [3, 4], accept = [true, false])
-    @test Gustavo.Fring._held_rows(rows) == [true, true]
-    @test Gustavo.Fring._held_rows(merge(rows, (; extra = [3, 3]))) == [true, false]
+# A band-wide delay per scan and station, beside per-window delays and phases
+# that hold over the track: each window's phase moves with the band-wide delay
+# at its center frequency.
+function _mbd_ps(; nant = 5, nspw = 4, nchan = 16, nscans = 4, noise = 1.0, seed = 11)
+    rng = StableRNG(seed)
+    chan_bw, spw_sep, ref_freq = 2.0e6, 1.0e8, 230.0e9
+    nfeed = 2
+    offset = 2π .* rand(rng, nant, nfeed, nspw) .- π
+    slope = 2.0e-9 .* (rand(rng, nant, nfeed, nspw) .- 0.5)
+    mbd = 4.0e-9 .* (rand(rng, nant, nscans) .- 0.5)
+    freqs = [ref_freq + (b - 1) * spw_sep + (c - 1) * chan_bw for c in 1:nchan, b in 1:nspw]
+    f0 = sum(freqs) / length(freqs)
+    bp = zeros(nant, nfeed, nspw * nchan, nscans)
+    for a in 1:nant, f in 1:nfeed, b in 1:nspw, c in 1:nchan, s in 1:nscans
+        ν = (c - 1 - (nchan - 1) / 2) * chan_bw
+        bp[a, f, (b - 1) * nchan + c, s] = offset[a, f, b] + 2π * slope[a, f, b] * ν + 2π * mbd[a, s] * (freqs[c, b] - f0)
+    end
+    ps, truth = _build_fringe_ps(; nant, nspw, nchan, nscans, noise, chan_bw, spw_sep, ref_freq, bandpass = bp, eltype = ComplexF64, seed)
+    return ps, (; truth..., mbd)
+end
+
+_mbd_model(; window_time = GlobalTime()) = GainModel(;
+    phase = (;
+        mbd = GainComponent(Delay(); Ti = PerScan(), Feed = SharedFeeds()),
+        delay = GainComponent(Delay(); Ti = window_time, Frequency = PerSpectralWindow(), Feed = PerFeed()),
+        rate = GainComponent(Rate(); Ti = PerScan(), Feed = SharedFeeds()),
+        phase = GainComponent(ConstantTerm(); Ti = window_time, Frequency = PerSpectralWindow(), Feed = PerFeed()),
+    ),
+)
+
+# Each station's band-wide delay against station 1's, as its change from the
+# first scan, less the truth's: the model leaves a constant per station free.
+function _mbd_error(sol, truth)
+    τ = permutedims(parent(only(c for c in sol.components if last(c.path) === :mbd).params)[1, 1, 1, :, :])
+    d = (τ .- τ[:, 1:1]) .- (truth.mbd .- truth.mbd[:, 1:1])
+    return maximum(abs, d .- d[1:1, :])
+end
+
+@testset "fringe closure: window phases held over the track give the multiband delay" begin
+    ps, truth = _mbd_ps()
+    dets = _window_dets(ps)
+    held = fit(FringeClosure(; model = _mbd_model(), gauge = PinAntenna(1)), dets)
+    @test _window_spread(_window_phasors(held, ps)) < 0.1
+    # Free per scan, the window phases take the phase change across windows,
+    # so the band-wide delay is the in-window delays' alone.
+    free = fit(FringeClosure(; model = _mbd_model(; window_time = PerScan()), gauge = PinAntenna(1)), dets)
+    @test _window_spread(_window_phasors(free, ps)) < 0.1
+    @test _mbd_error(held, truth) < 2.0e-11
+    @test _mbd_error(held, truth) < _mbd_error(free, truth) / 5
+end
+
+@testset "fringe closure: a component the rows see only beside another" begin
+    # A band-wide delay per scan beside per-window delays and phases that are
+    # free every scan: the rows see only their sum. Each station's first-feed
+    # window delays sum to zero over the windows, the band-wide delay carries
+    # the rest, and the calibrated data are the same.
+    ps, _ = _window_ps()
+    dets = _window_dets(ps)
+    model = _window_model()
+    both = GainModel(; phase = (; mbd = GainComponent(Delay(); Ti = PerScan(), Feed = SharedFeeds()), model.phase...))
+    one = fit(FringeClosure(; model, gauge = PinAntenna(1)), dets)
+    two = fit(FringeClosure(; model = both, gauge = PinAntenna(1)), dets)
+    a, b = _window_phasors(one, ps), _window_phasors(two, ps)
+    @test maximum(k -> maximum(abs, rem2pi.(first.(a[k]) .- first.(b[k]), RoundNearest)), keys(a)) < 1.0e-6
+    window = only(c for c in two.components if last(c.path) === :delay).params[Feed = At(1)]
+    @test maximum(abs, sum(parent(window); dims = dimnum(window, Frequency))) < 1.0e-18
+end
+
+@testset "fringe closure: a feed's band-wide delay beside its window delays and phases" begin
+    ps, _ = _mbd_ps()
+    dets = _window_dets(ps)
+    base = _mbd_model()
+    model = GainModel(;
+        phase = (; base.phase..., rel_delay = GainComponent(Delay(); Ti = PerScan(), Feed = ExceptFeed(1))),
+    )
+    sol = fit(FringeClosure(; model, gauge = PinAntenna(1)), dets)
+    @test _window_spread(_window_phasors(sol, ps)) < 0.1
+end
+
+@testset "fringe closure: window phases in single precision" begin
+    ps, _ = _mbd_ps()
+    dets = _window_dets(ps)
+    sol = fit(FringeClosure(; model = _mbd_model(), gauge = PinAntenna(1), closure = Gustavo.Fring.Stationization(eltype = Float32)), dets)
+    @test _window_spread(_window_phasors(sol, ps)) < 0.1
 end

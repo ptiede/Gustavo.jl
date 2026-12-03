@@ -41,12 +41,15 @@
         @test warned
     end
 
-    # Two feed-2 delays that every detection sees only as their sum.
+    # Two feed-2 delays that every detection sees only as their sum: the fit
+    # splits it between them, and calibrates the data as one of them does.
     twice = merge(
         FP.default_fringe_model();
         phase = (; rel_delay_global = CAL.GainComponent(CAL.Delay(); Ti = CAL.GlobalTime(), Feed = CAL.SingleFeed(2))),
     )
-    @test_throws "the system does not determine every unknown" _fringe_fit(ps, FringeClosure(; model = twice, gauge = PinAntenna(1)))
+    one = _precal(_fringe_fit(ps, FringeClosure(; gauge = PinAntenna(1))), ps)
+    two = _precal(_fringe_fit(ps, FringeClosure(; model = twice, gauge = PinAntenna(1))), ps)
+    @test all(k -> parent(one[k][:visibility]) ≈ parent(two[k][:visibility]), keys(one))
 end
 
 @testset "a rate needs two times per scan" begin
@@ -80,10 +83,10 @@ end
         gauge = ByComponent((; rat = PinAntenna(2)); default = PinAntenna(1)),
     )
 
-    offset = _fringe_fit(ps, FringeClosure(; gauge = DelayOffset(2.0e-9)))
-    @test all(≈(2.0e-9; atol = 1.0e-18), at(offset, :mbd, "A1"))
-    @test rel(offset, :mbd, 1) ≈ rel(pinned, :mbd, 1) atol = 1.0e-18
-    @test params(offset, :rate) == params(pinned, :rate)
+    # The closure fixes free directions by a reference station or a zero sum,
+    # not by a gauge's own constraint rows.
+    @test_throws "phase.mbd has DelayOffset" FringeClosure(; gauge = DelayOffset(2.0e-9))
+    @test_throws "phase.rate has DelayOffset" FringeClosure(; gauge = ByComponent((; rate = DelayOffset(1.0)); default = PinAntenna(1)))
 end
 
 @testset "each fit applies its own gauge" begin

@@ -98,7 +98,7 @@ _same_component_signature(a::GainComponent, b::GainComponent) =
 # measures, in any frequency segmentation: the closure places each detection
 # in the segment its channels fall in, and rejects one spanning several.
 # Everything else must map to `nothing`, so that it is unfittable by the
-# matched filter rather than approximated: `_solve_kind_cols!` writes one θ
+# matched filter rather than approximated: `_solve_joint!` writes one θ
 # column per (station, feed, frequency segment, time) node — the block's first
 # parameter — so a multi-parameter term such as a polynomial would have its
 # trailing parameters left at zero. A `Dispersion` falls through to `nothing`
