@@ -693,6 +693,25 @@ delays; the closure sets each station's window delays to sum to zero over the
 windows (rule 2 of [Gauge freedom](@ref)), so the band-wide delay carries it,
 and its change from scan to scan is the measurement.
 
+A search across the whole band with a [per-window readout](@ref "Per-window
+readout") gives the same rows without searching each window on its own:
+
+```julia
+dets = fit(FringeSearch(; readout = PerSpectralWindow()), ps)
+sol = fit(FringeClosure(; model, gauge = PinAntenna("A1", "A2")), dets)
+```
+
+Each cell gives one rate row from the joint detection and, per window ``s``, a
+delay row and a phase row from the window's delay and phase, in the segment
+the window's channels fall in, at its mean frequency ``f_s``, weighted by the
+window's SNR and frequency spread. The joint `pfa` accepts or rejects every row
+of the cell, so a baseline too weak in each window but detected across the band
+enters with all its windows, and the band-wide delay learns from the phase
+change across the windows of every baseline the band-wide search detects. The
+turns of a window's phase start from the joint peak: it is placed within ``\pi``
+of ``\hat\varphi + 2\pi\hat\tau(f_s - f_0)``, and the delay part of that
+prediction replaces the delay rows' solution as its start.
+
 ## Adhoc
 
 The adhoc solver ([`Adhoc`](@ref Gustavo.Adhoc)) solves a phase and a

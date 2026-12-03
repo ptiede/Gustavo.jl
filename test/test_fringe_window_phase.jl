@@ -336,3 +336,39 @@ end
     @test all(c -> all(isnan, unpredicted[:window_snr][AntennaPair(At(c[1])), FeedPair(At(c[2]))]), a4)
     @test count(unpredicted[:valid]) == length(unpredicted[:valid]) - length(a4)
 end
+
+# ── The closure from windows read out at the multiband peak ──────────────────
+
+# Aligned windows under a band-wide delay per station and scan, turning the
+# phase by several turns across the band.
+function _weak_ps(; noise, nant = 4, nspw = 4, nchan = 16, nscans = 3, seed = 13)
+    rng = StableRNG(seed)
+    chan_bw, spw_sep, ref_freq = 2.0e6, 1.0e8, 230.0e9
+    mbd = 2.0e-8 .* (rand(rng, nant, nscans) .- 0.5)
+    freqs = [ref_freq + (b - 1) * spw_sep + (c - 1) * chan_bw for c in 1:nchan, b in 1:nspw]
+    f0 = sum(freqs) / length(freqs)
+    bp = zeros(nant, 2, nspw * nchan, nscans)
+    for a in 1:nant, f in 1:2, b in 1:nspw, c in 1:nchan, s in 1:nscans
+        bp[a, f, (b - 1) * nchan + c, s] = 2π * mbd[a, s] * (freqs[c, b] - f0)
+    end
+    ps, truth = _build_fringe_ps(; nant, nspw, nchan, nscans, noise, chan_bw, spw_sep, ref_freq, bandpass = bp, eltype = ComplexF64, seed)
+    return ps, (; truth..., mbd)
+end
+
+_detected_fraction(dets) = mean(d -> mean(<=(1.0e-4), parent(d.pfa)), dets)
+
+@testset "fringe closure: windows too weak alone enter at the multiband peak" begin
+    ps, truth = _weak_ps(; noise = 12.0)
+    readout = fit(FringeSearch(; readout = PerSpectralWindow()), ps)
+    windows = _window_dets(ps)
+    @test _detected_fraction(windows) < 0.1
+    @test _detected_fraction(readout) > 0.95
+    closure = FringeClosure(; model = _mbd_model(), gauge = PinAntenna(1))
+    joint = fit(closure, readout)
+    @test isempty(joint.info.flagged_ant)
+    @test _mbd_error(joint, truth) < 5.0e-10
+    alone = with_logger(NullLogger()) do
+        fit(closure, windows)
+    end
+    @test !isempty(alone.info.flagged_ant)
+end

@@ -254,11 +254,10 @@ function _rate_floor(delay_rate, freq_mean)
     return delay_rate * freq_mean
 end
 
-# The frequency segment of `plan` a detection stack's channels fall in. A
-# stack recording no channels was searched across the whole band, which only a
-# component unsplit in frequency can take.
-function _stack_segment(plan::ComponentPlan, sc)
-    chans = get(DimensionalData.metadata(sc), :channels, nothing)
+# The frequency segment of `plan` a detection's channels `chans` fall in.
+# `nothing` means a search across the whole band, which only a component
+# unsplit in frequency can take.
+function _stack_segment(plan::ComponentPlan, chans)
     if isnothing(chans)
         plan.shape.Frequency == 1 && return 1
         throw(
@@ -428,9 +427,10 @@ end
 # index, the mean frequency and RMS frequency/time spreads the weights need,
 # the searched windows, and, for phase rows, the frequency `f0` and epoch the
 # phases are referenced to and the searched `channels`, as positions in the
-# solve geometry.
-_scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window = nothing, rate_window = nothing; channels = nothing, f0 = nothing, epoch = nothing) =
-    (; ti = Int(ti), freq_mean, freq_rms, time_rms, delay_window, rate_window, channels, f0, epoch)
+# solve geometry. `windows` is `nothing`, or the per-window readout's windows,
+# each with `channels` in the solve geometry, `f0` and `freq_rms`.
+_scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window = nothing, rate_window = nothing; channels = nothing, f0 = nothing, epoch = nothing, windows = nothing) =
+    (; ti = Int(ti), freq_mean, freq_rms, time_rms, delay_window, rate_window, channels, f0, epoch, windows)
 
 # Attach a representative global time index to an existing detection stack (the
 # search's own `search_scan` return, which carries no `:ti` — the caller knows
@@ -438,8 +438,8 @@ _scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window = nothing, rate_windo
 _with_ti(
     stack::AbstractDimStack, ti::Integer; freq_mean::Union{Nothing, Real} = nothing,
     freq_rms::Union{Nothing, Real} = nothing, time_rms::Union{Nothing, Real} = nothing,
-    delay_window = nothing, rate_window = nothing, channels = nothing, f0 = nothing, epoch = nothing,
-) = DimensionalData.rebuild(stack; metadata = _scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window, rate_window; channels, f0, epoch))
+    delay_window = nothing, rate_window = nothing, channels = nothing, f0 = nothing, epoch = nothing, windows = nothing,
+) = DimensionalData.rebuild(stack; metadata = _scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window, rate_window; channels, f0, epoch, windows))
 
 _scan_pairs(sc::AbstractDimStack) = collect(DimensionalData.lookup(sc, AntennaPair))
 _scan_feeds(sc::AbstractDimStack) = collect(DimensionalData.lookup(sc, FeedPair))
@@ -596,52 +596,66 @@ function _solve_joint!(
     # Per row: whether its detection is real (`pfa <= pfa_max`). Only these
     # connect stations into a fringe group; the rest constrain and no more.
     raccept = Bool[]
+    # Per phase row read out per window: the delay part of the joint
+    # detection's prediction, which its turns start from; NaN for other rows.
+    rjoint = T[]
     for (sidx, sc) in enumerate(scans)
         meta = DimensionalData.metadata(sc)
         bl_pairs = map(((a, b),) -> (_antenna_index(index, a), _antenna_index(index, b)), _scan_pairs(sc))
         feeds = _scan_feeds(sc)
         ti = _scan_ti(sc)
-        fsegs = [_stack_segment(plan, sc) for plan in plans]
         tsegs = [plan.tseg_id[ti] for plan in plans]
-        f0, epoch = get(meta, :f0, nothing), get(meta, :epoch, nothing)
-        coef = [T[_row_coefficient(t, kinds[j], plans[j], fsegs[j], tsegs[j], f0, epoch) for j in eachindex(plans)] for t in types]
-        # Per stack, not per row: the band and duration are properties of the
-        # observation, so every row of one stack shares this lever arm.
-        σν = :delay in types ? T(_require_spread(meta.freq_rms, :delay, opts.loss)) : one(T)
+        epoch = get(meta, :epoch, nothing)
+        obs = _stack_observations(sc, types, opts.loss)
         σt = :rate in types ? T(_require_spread(meta.time_rms, :rate, opts.loss)) : one(T)
         floor = (;
             delay = T(opts.systematic_delay), phase = T(opts.systematic_phase),
             rate = :rate in types ? T(_rate_floor(opts.systematic_delay_rate, meta.freq_mean)) : zero(T),
         )
-        for bi in eachindex(bl_pairs), p in eachindex(feeds)
-            det = sc[AntennaPair(bi), FeedPair(p)]
-            det.valid || continue                   # no data in this cell, no measurement
-            a, b = bl_pairs[bi]
-            a == b && continue
-            fa, fb = feeds[p]
-            accept = det.pfa <= opts.pfa_max
-            for (k, t) in pairs(types)
-                nsA = Int[]; nsB = Int[]; cA = T[]; cB = T[]
-                for j in eachindex(plans)
-                    c = coef[k][j]
-                    iszero(c) && continue
-                    plan, fs, ts = plans[j], fsegs[j], tsegs[j]
-                    for (st, fd, ns, cs) in ((a, fa, nsA, cA), (b, fb, nsB, cB))
-                        nd = _feed_node(plan.tying, fd)
-                        col = nd == 0 ? 0 : _block_index(plan, nd, fs, ts, st)
-                        col == 0 && continue
-                        n = getnode(col, st, fd, sidx, plan.path)
-                        push!(ns, n); push!(cs, c)
-                        node_group[n] = (plan.path, nd, fs, ts)
+        joint_layers = _joint_layers(sc)
+        for o in obs
+            # A plan's segment only where one of the observation's rows moves it.
+            moved = [any(t -> _row_moves(t, kinds[j]), o.types) for j in eachindex(plans)]
+            fsegs = [moved[j] ? _stack_segment(plans[j], o.channels) : 0 for j in eachindex(plans)]
+            coef = [T[moved[j] ? _row_coefficient(t, kinds[j], plans[j], fsegs[j], tsegs[j], o.f0, epoch) : zero(T) for j in eachindex(plans)] for t in o.types]
+            σν = T(o.freq_rms)
+            for bi in eachindex(bl_pairs), p in eachindex(feeds)
+                det = joint_layers[AntennaPair(bi), FeedPair(p)]
+                det.valid || continue                   # no data in this cell, no measurement
+                a, b = bl_pairs[bi]
+                a == b && continue
+                fa, fb = feeds[p]
+                accept = det.pfa <= opts.pfa_max
+                for (k, t) in pairs(o.types)
+                    val, snr = _observed(sc, o, det, t, bi, p)
+                    isnan(val) && continue              # the window holds no data
+                    nsA = Int[]; nsB = Int[]; cA = T[]; cB = T[]
+                    for j in eachindex(plans)
+                        c = coef[k][j]
+                        iszero(c) && continue
+                        plan, fs, ts = plans[j], fsegs[j], tsegs[j]
+                        for (st, fd, ns, cs) in ((a, fa, nsA, cA), (b, fb, nsB, cB))
+                            nd = _feed_node(plan.tying, fd)
+                            col = nd == 0 ? 0 : _block_index(plan, nd, fs, ts, st)
+                            col == 0 && continue
+                            n = getnode(col, st, fd, sidx, plan.path)
+                            push!(ns, n); push!(cs, c)
+                            node_group[n] = (plan.path, nd, fs, ts)
+                        end
                     end
+                    (isempty(nsA) || isempty(nsB)) && continue
+                    joint = T(NaN)
+                    if t === :phase && o.window != 0
+                        joint = T(2π * det.delay * (o.f0 - meta.f0))
+                        val = det.phase + joint + rem2pi(val - det.phase - joint, RoundNearest)
+                    end
+                    push!(rowA, nsA); push!(rowB, nsB); push!(coefA, cA); push!(coefB, cB)
+                    push!(rextra, t === :phase ? sourcenode(ti, a, b, fa, fb, sidx) : 0)
+                    push!(rval, val); push!(rjoint, joint)
+                    push!(rw, _row_weight(_sigma_stat(t, snr, σν, σt), floor[t], accept ? one(T) : T(opts.weak_sys_scale)))
+                    push!(raccept, accept); push!(rscan, sidx); push!(rtype, t)
+                    push!(rsta_a, a); push!(rsta_b, b); push!(rfeed_a, fa); push!(rfeed_b, fb)
                 end
-                (isempty(nsA) || isempty(nsB)) && continue
-                push!(rowA, nsA); push!(rowB, nsB); push!(coefA, cA); push!(coefB, cB)
-                push!(rextra, t === :phase ? sourcenode(ti, a, b, fa, fb, sidx) : 0)
-                push!(rval, getfield(det, t))
-                push!(rw, _row_weight(_sigma_stat(t, det.snr, σν, σt), floor[t], accept ? one(T) : T(opts.weak_sys_scale)))
-                push!(raccept, accept); push!(rscan, sidx); push!(rtype, t)
-                push!(rsta_a, a); push!(rsta_b, b); push!(rfeed_a, fa); push!(rfeed_b, fb)
             end
         end
     end
@@ -692,7 +706,7 @@ function _solve_joint!(
         others = rtype .!== :phase
         start = any(others) ? first(robust!(BitVector(others))) : zeros(T, nnodes)
         isphase(n) = node_kind[n] === :phase
-        ref = [_side_value(rows, i, start, !isphase) for i in phase_rows]
+        ref = [isnan(rjoint[i]) ? _side_value(rows, i, start, !isphase) : rjoint[i] for i in phase_rows]
         v = rval[phase_rows] .- ref
         _unwrap_phase_rows!(
             v, [filter(isphase, rowA[i]) for i in phase_rows], [filter(isphase, rowB[i]) for i in phase_rows],
@@ -772,6 +786,40 @@ function _solve_joint!(
 end
 
 const _MAX_UNWRAP_SOLVES = 10
+
+# Whether a component of `kind` can enter a row of type `row`.
+_row_moves(row::Symbol, kind::Symbol) = row === kind || (row === :phase && kind in (:delay, :rate))
+
+# A stack's joint-detection layers, with or without per-window layers beside them.
+_joint_layers(sc) = sc[(:delay, :rate, :phase, :amp, :snr, :pfa, :valid)]
+
+# What a detection stack measures, as row sets that share channels, a
+# reference frequency `f0` and a frequency spread: the joint detection's rows,
+# or with a per-window readout the joint rate and, per window (`window`), its
+# delay and phase; `window` is 0 for the joint rows.
+function _stack_observations(sc, types, loss)
+    meta = DimensionalData.metadata(sc)
+    spread(rms, ts) = :delay in ts ? _require_spread(rms, :delay, loss) : 1.0
+    windows = get(meta, :windows, nothing)
+    if isnothing(windows)
+        return [(; types, channels = get(meta, :channels, nothing), f0 = get(meta, :f0, nothing), freq_rms = spread(meta.freq_rms, types), window = 0)]
+    end
+    joint = filter(==(:rate), types)
+    each = filter(in((:delay, :phase)), types)
+    obs = [(; types = joint, channels = get(meta, :channels, nothing), f0 = get(meta, :f0, nothing), freq_rms = 1.0, window = 0)]
+    for (w, win) in pairs(windows)
+        push!(obs, (; types = each, win.channels, win.f0, freq_rms = spread(win.freq_rms, each), window = w))
+    end
+    return obs
+end
+
+# The value and SNR of observation `o`'s row of type `t` in cell `(bi, p)`.
+function _observed(sc, o, det, t, bi, p)
+    o.window == 0 && return getfield(det, t), det.snr
+    cell = (AntennaPair(bi), FeedPair(p), SpectralWindow(o.window))
+    layer = t === :delay ? sc.window_delay : sc.window_phase
+    return layer[cell...], sc.window_snr[cell...]
+end
 
 # The value side A minus side B of row `i` gives over the nodes `use` selects.
 function _side_value(rows, i, x, use)

@@ -353,7 +353,8 @@ _vetted_model(c::FringeClosure, geom::DataGeometry) = _vet_model(
 # A scan's detections as the station solve reads them: placed at the closure
 # geometry's time index of the scan's first epoch, with the lever arms that set
 # the delay and rate uncertainties, the searched channels as positions in the
-# closure geometry, and the frequency and epoch the phases are referenced to.
+# closure geometry, and the frequency and epoch the phases are referenced to;
+# likewise each read-out window's channels.
 function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
     meta = metadata(d)
     (has_rate && length(meta.geom.times) < 2) && throw(
@@ -366,9 +367,11 @@ function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
     ti = Calibration._time_index(geom, first(meta.geom.times))
     position = Dict(f => c for (c, f) in pairs(geom.channel_freqs))
     channels = [position[f] for f in meta.geom.channel_freqs]
+    windows = get(meta, :windows, nothing)
+    windows = isnothing(windows) ? nothing : [(; w..., channels = channels[w.channels]) for w in windows]
     return Fring._with_ti(
         d, ti; meta.freq_mean, meta.freq_rms, meta.time_rms, meta.search.delay_window, meta.search.rate_window,
-        channels, f0 = meta.geom.f0, meta.epoch,
+        channels, f0 = meta.geom.f0, meta.epoch, windows,
     )
 end
 
