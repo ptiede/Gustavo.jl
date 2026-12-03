@@ -247,3 +247,92 @@ end
     sol = fit(FringeClosure(; model = _mbd_model(), gauge = PinAntenna(1), closure = Gustavo.Fring.Stationization(eltype = Float32)), dets)
     @test _window_spread(_window_phasors(sol, ps)) < 0.1
 end
+
+# ── The per-window readout at the multiband peak ─────────────────────────────
+
+# One scan whose windows carry the same visibilities, each turned by its own
+# per-station phase and delay when `misalign`.
+function _readout_ps(; misalign, noise, nant = 4, nspw = 4, nchan = 16, seed = 3)
+    rng = StableRNG(seed)
+    offset = misalign ? 2π .* rand(rng, nant, 2, nspw) .- π : zeros(nant, 2, nspw)
+    delay = misalign ? 4.0e-9 .* (rand(rng, nant, 2, nspw) .- 0.5) : zeros(nant, 2, nspw)
+    bp = zeros(nant, 2, nspw * nchan, 1)
+    for a in 1:nant, f in 1:2, b in 1:nspw, c in 1:nchan
+        ν = (c - 1 - (nchan - 1) / 2) * 2.0e6
+        bp[a, f, (b - 1) * nchan + c, 1] = offset[a, f, b] + 2π * delay[a, f, b] * ν
+    end
+    ps, _ = _build_fringe_ps(; nant, nspw, nchan, noise, bandpass = bp, eltype = ComplexF64, seed = 5)
+    return ps
+end
+
+_readout_search(ps) = only(fit(FringeSearch(; readout = PerSpectralWindow()), ps))
+
+# The joint SNR over the windows' SNRs added in quadrature, the SNR a coherent
+# sum over the windows reaches.
+function _coherent_fraction(det)
+    quadrature = vec(sqrt.(sum(abs2, det.window_snr; dims = SpectralWindow)))
+    return vec(det.snr) ./ quadrature
+end
+
+@testset "fringe search: a window read out at the joint peak is its own search" begin
+    ps = _readout_ps(; misalign = true, noise = 0.05)
+    joint = _readout_search(ps)
+    names = lookup(joint, SpectralWindow)
+    @test [w.name for w in metadata(joint).windows] == names
+    for (k, single) in pairs(mapsets(g -> only(fit(FringeSearch(), g)), groupby(ps, _scan_window)))
+        window = SpectralWindow(At(string(k.window)))
+        @test metadata(joint).windows[findfirst(==(string(k.window)), names)].f0 ≈ metadata(single).freq_mean
+        @test joint.window_delay[window] ≈ single.delay atol = 1.0e-12
+        @test maximum(abs, rem2pi.(joint.window_phase[window] .- single.phase, RoundNearest)) < 1.0e-4
+        @test joint.window_snr[window] ≈ single.snr rtol = 1.0e-4
+    end
+    hierarchical = only(fit(FringeSearch(; readout = PerSpectralWindow(), algorithm = Gustavo.Fring.HierarchicalMBD()), ps))
+    @test hierarchical.window_delay ≈ joint.window_delay atol = 1.0e-15
+    @test maximum(abs, rem2pi.(hierarchical.window_phase .- joint.window_phase, RoundNearest)) < 1.0e-6
+end
+
+@testset "fringe search: aligned windows add coherently at the joint peak" begin
+    misaligned = _readout_search(_readout_ps(; misalign = true, noise = 0.05))
+    @test minimum(_coherent_fraction(misaligned)) < 0.8
+    aligned = _readout_search(_readout_ps(; misalign = false, noise = 0.5))
+    @test all(>(0.999), _coherent_fraction(aligned))
+    nspw = length(lookup(aligned, SpectralWindow))
+    @test vec(aligned.snr) ≈ sqrt(nspw) .* vec(mean(aligned.window_snr; dims = SpectralWindow)) rtol = 1.0e-3
+end
+
+@testset "fringe search: no readout keeps the joint detection alone" begin
+    det = only(fit(FringeSearch(), _readout_ps(; misalign = false, noise = 0.5)))
+    @test keys(det) == (:delay, :rate, :phase, :amp, :snr, :pfa, :valid)
+    @test isnothing(metadata(det).windows)
+end
+
+@testset "fringe search: a steered cell reads its windows out at the predicted point" begin
+    ps = _readout_ps(; misalign = true, noise = 0.05)
+    group = only(values(groupby(ps, XRadio.ByScan())))
+    geom = Gustavo.Calibration.DataGeometry(group)
+    gc = Gustavo.Fring._GroupCells(group, geom)
+    search = FringeSearch(; readout = PerSpectralWindow())
+    res = Gustavo.Fring.search_scan(gc, geom, search)
+    cell = (AntennaPair(At(("A1", "A2"))), FeedPair(At((1, 1))))
+    # Station terms predicting the blind peak for that cell.
+    delay, rate = map(1:2) do _
+        DimArray(zeros(4, 2), (AntennaName(["A1", "A2", "A3", "A4"]), Feed(1:2)))
+    end
+    delay[AntennaName(At("A1")), Feed(1)] = res[:delay][cell...]
+    rate[AntennaName(At("A1")), Feed(1)] = res[:rate][cell...]
+    s = Gustavo.Fring.steer_scan(gc, geom, search, (; delay, rate))
+    for layer in (:window_delay, :window_amp, :window_snr)
+        @test s[layer][cell...] ≈ res[layer][cell...] rtol = 1.0e-6
+    end
+    @test maximum(abs, rem2pi.(s[:window_phase][cell...] .- res[:window_phase][cell...], RoundNearest)) < 1.0e-6
+    @test s[:snr][cell...] ≈ res[:snr][cell...] rtol = 1.0e-6
+    @test keys(Gustavo.Fring.steer_scan(gc, geom, FringeSearch(), (; delay, rate))) == (:delay, :rate, :phase, :amp, :snr, :pfa, :valid)
+    # A feed without a prediction leaves every cell it is in unmeasured.
+    delay[AntennaName(At("A4")), Feed(2)] = NaN
+    unpredicted = Gustavo.Fring.steer_scan(gc, geom, search, (; delay, rate))
+    a4 = [(p, f) for p in lookup(unpredicted, AntennaPair), f in lookup(unpredicted, FeedPair) if (p[1] == "A4" && f[1] == 2) || (p[2] == "A4" && f[2] == 2)]
+    @test !isempty(a4)
+    @test all(c -> !unpredicted[:valid][AntennaPair(At(c[1])), FeedPair(At(c[2]))], a4)
+    @test all(c -> all(isnan, unpredicted[:window_snr][AntennaPair(At(c[1])), FeedPair(At(c[2]))]), a4)
+    @test count(unpredicted[:valid]) == length(unpredicted[:valid]) - length(a4)
+end

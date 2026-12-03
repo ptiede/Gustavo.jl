@@ -10,7 +10,7 @@ diagnostics over them.
 module Fring
 
 using OhMyThreads: tforeach, tmap, DynamicScheduler, SerialScheduler, TaskLocalValue
-using ..Gustavo: Frequency, BaselineID, Feed, FeedNode, Polarization, Scan, AntennaPair, FeedPair, AntennaName,
+using ..Gustavo: Frequency, BaselineID, Feed, FeedNode, Polarization, Scan, AntennaPair, FeedPair, SpectralWindow, AntennaName,
     feed_pairs, check_layer_axes, _cell_plane, max_tasks
 using ..Calibration
 import XRadio

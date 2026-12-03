@@ -254,70 +254,49 @@ function scan_antenna_terms(model, layout, θ, ti::Integer, antennas)
 end
 
 """
-    steer_scan(group, geom, res, f0, t0, sta_delay, sta_rate; cells, executor = SerialScheduler())
+    steer_scan(group, geom, params::FringeSearch, predicted; executor = SerialScheduler(), t0 = geom.t0) -> DimStack
 
-Re-measure every cell of `res`, the `search_scan` result for scan group
-`group`, at the delay and rate the station solution predicts for it
-(`τ_{a,fa} − τ_{b,fb}`, and the same difference in rate) rather than at a
-blind search peak. `sta_delay` and `sta_rate` are `DimArray`s over
-`AntennaName × Feed`, as [`scan_antenna_terms`](@ref) returns them; the result
-is labeled like `res`.
+Measure every cross cell of a scan group at the delay and rate a station
+solution predicts for it (`τ_{a,fa} − τ_{b,fb}`, and the same difference in
+rate) rather than at a blind search peak. `predicted = (; delay, rate)` holds
+`DimArray`s over `AntennaName × Feed`, as [`scan_antenna_terms`](@ref) returns
+them.
 
 This recovers a fringe too weak to survive a blind search: the trial count
-collapses from the search plane's ~1e4 cells to the `cells` covering the
-prediction's uncertainty, so the SNR needed to clear a given false-alarm
-probability drops by roughly 1.5σ.
+collapses from the search plane's ~1e4 cells to the `params.steer_cells`
+covering the prediction's uncertainty, so the SNR needed to clear a given
+false-alarm probability drops by roughly 1.5σ.
 
-The steered SNR is comparable to the blind one because both are formed
-against the same noise (`σ = |D_blind|/snr` at the blind peak). Cells with
-no usable data, or whose two stations are not both solved this scan, come
-back `NaN`.
-
-The cells are measured on `executor`, each into its own entries of the result.
+The result is laid out as [`search_scan`](@ref)'s, per-window readout
+included, and its SNR is the search's `|D|/√Σw`, so steered and blind
+detections are comparable. A cell is not `valid` where it holds no usable
+data or either station's feed has no prediction.
 """
-steer_scan(group::XRadio.ProcessingSet, geom::DataGeometry, res, f0::Real, t0::Real, sta_delay, sta_rate; kw...) =
-    steer_scan(_GroupCells(group, geom), res, f0, t0, sta_delay, sta_rate; kw...)
+steer_scan(group::XRadio.ProcessingSet, geom::DataGeometry, params::FringeSearch, predicted; kw...) =
+    steer_scan(_GroupCells(group, geom), geom, params, predicted; kw...)
 
 function steer_scan(
-        gc::_GroupCells, res, f0::Real, t0::Real,
-        sta_delay::DimensionalData.AbstractDimArray, sta_rate::DimensionalData.AbstractDimArray;
-        cells::Real = 9.0, executor = SerialScheduler(),
+        gc::_GroupCells, geom::DataGeometry, params::FringeSearch, predicted;
+        executor = SerialScheduler(), t0::Real = geom.t0,
     )
-    lookup(res, AntennaPair) == gc.antenna_pairs && lookup(res, FeedPair) == gc.feeds || throw(
-        DimensionMismatch("the detections do not label the scan group's cells"),
-    )
-    C = eltype(first(first(gc.layers)))
-    T = real(C)
-    nan() = fill(T(NaN), DimensionalData.dims(res))
-    sdelay, srate, sphase, samp, ssnr, spfa = nan(), nan(), nan(), nan(), nan(), nan()
-    workspace = TaskLocalValue{FringeWorkspace{C, T}}(() -> FringeWorkspace(C))
-    antenna(x, a, f) = x[AntennaName(At(a)), Feed(At(f))]
-    # Each cell writes only its own entries of the result arrays.
-    tforeach(vec(CartesianIndices((eachindex(gc.antenna_pairs), eachindex(gc.feeds)))); scheduler = executor) do I
-        j, q = Tuple(I)
-        cell = (AntennaPair(j), FeedPair(q))
-        res[:valid][cell] || return
-        snr0 = res[:snr][cell]
-        snr0 > 0 || return
+    station(x, a, f) = x[AntennaName(At(a)), Feed(At(f))]
+    return _measure_cells(gc, geom, params, Float64(t0), executor) do X, Wm, _, j, q
         a, b = gc.antenna_pairs[j]
         fa, fb = gc.feeds[q]
-        dpred = antenna(sta_delay, a, fa) - antenna(sta_delay, b, fb)
-        rpred = antenna(sta_rate, a, fa) - antenna(sta_rate, b, fb)
-        (isfinite(dpred) && isfinite(rpred)) || return
-        X, Wm = _gather_cell!(workspace[], gc, j, q)
-        # σ of the blind pass, recovered from its own reported SNR.
-        σ = abs(_exact_matched_filter(X, gc.freqs, gc.times, f0, t0, res[:delay][cell], res[:rate][cell])) / snr0
-        σ > 0 || return
-        D = _exact_matched_filter(X, gc.freqs, gc.times, f0, t0, dpred, rpred)
-        Wsum = sum(Wm)
-        sdelay[cell] = dpred
-        srate[cell] = rpred
-        sphase[cell] = angle(D)
-        samp[cell] = Wsum > 0 ? abs(D) / Wsum : NaN
-        ssnr[cell] = abs(D) / σ
-        spfa[cell] = fringe_pfa(ssnr[cell], cells)
+        delay = station(predicted.delay, a, fa) - station(predicted.delay, b, fb)
+        rate = station(predicted.rate, a, fa) - station(predicted.rate, b, fb)
+        _steered_detection(X, Wm, gc, geom.f0, Float64(t0), delay, rate, params.steer_cells)
     end
-    return (delay = sdelay, rate = srate, phase = sphase, amp = samp, snr = ssnr, pfa = spfa)
+end
+
+# The matched filter of the weighted plane `(X, Wm)` at `(delay, rate)` as a
+# `Detection` whose `pfa` is over `cells` trials.
+function _steered_detection(X, Wm, gc::_GroupCells, f0, t0, delay, rate, cells)
+    T = real(eltype(X))
+    Wsum = sum(Wm)
+    (Wsum > 0 && isfinite(delay) && isfinite(rate)) || return _invalid_detection(T)
+    D = _exact_matched_filter(X, gc.freqs, gc.times, f0, t0, delay, rate)
+    return _detection(D, T(delay), T(rate), Wsum, cells)
 end
 
 # The flag block for the solution `info` (plain parallel vectors): the

@@ -58,7 +58,7 @@ those cases instead.
 struct HierarchicalMBD <: AbstractSearchAlgorithm end
 
 """
-    FringeSearch(; delay_window, rate_window, oversample, quad_interp, algorithm, steer_cells)
+    FringeSearch(; delay_window, rate_window, oversample, quad_interp, algorithm, steer_cells, readout)
 
 Options for a fringe search: `fit(FringeSearch(...), ps)` searches every scan
 of `ps`, and [`baseline_fringe_search`](@ref) one baseline.
@@ -95,6 +95,12 @@ recorded `pfa`.
 - `steer_cells`   : the trial count of a steered measurement's `pfa`, the cells
   covering the uncertainty of the predicted fringe location (see
   `fit(::FringeSearch, ps; at)`). Default 9.
+- `readout`       : how [`search_scan`](@ref) reads each cell out at its peak.
+  `GlobalFrequency()` (default) reads the joint peak alone. `PerSpectralWindow()`
+  also measures each spectral window at the joint peak: the window's delay,
+  polished within the window from the joint delay, and its phase, amplitude and
+  SNR, the phase referred to the window's mean frequency. The joint search is
+  unchanged, so every window shares its rate and `pfa`.
 """
 Base.@kwdef struct FringeSearch
     delay_window::Tuple{Float64, Float64} = (-1.0e-6, 1.0e-6)
@@ -103,6 +109,7 @@ Base.@kwdef struct FringeSearch
     quad_interp::Bool = true
     algorithm::Union{Symbol, AbstractSearchAlgorithm} = :auto
     steer_cells::Float64 = 9.0
+    readout::AbstractFrequencySegmentation = GlobalFrequency()
 end
 
 """
@@ -690,34 +697,44 @@ function _polish_peak_exact!(
     for _ in 1:4
         if hd > 0
             _collapse_time!(S, X, times, t0, rate)
-            b0 = abs(_phase_sum(S, freqs, f0, delay))
-            am = abs(_phase_sum(S, freqs, f0, delay - hd))
-            ap = abs(_phase_sum(S, freqs, f0, delay + hd))
-            δ = _probe_step(am, b0, ap, hd)
-            if !iszero(δ)
-                Dn = _phase_sum(S, freqs, f0, delay + δ)
-                if abs(Dn) >= b0
-                    Dref = Dn; delay += δ
-                end
-            end
+            delay, Dref = _polish_step(S, freqs, f0, delay, hd, Dref)
             hd /= 2
         end
         if hr > 0
             _collapse_freq!(Tt, cf, X, freqs, f0, delay)
-            b0 = abs(_phase_sum(Tt, times, t0, rate))
-            am = abs(_phase_sum(Tt, times, t0, rate - hr))
-            ap = abs(_phase_sum(Tt, times, t0, rate + hr))
-            δ = _probe_step(am, b0, ap, hr)
-            if !iszero(δ)
-                Dn = _phase_sum(Tt, times, t0, rate + δ)
-                if abs(Dn) >= b0
-                    Dref = Dn; rate += δ
-                end
-            end
+            rate, Dref = _polish_step(Tt, times, t0, rate, hr, Dref)
             hr /= 2
         end
     end
     return (delay = delay, rate = rate, Dref = Dref)
+end
+
+# One polish step of the coordinate `x` swept over the collapsed vector `z`,
+# probing `±h`: the moved coordinate and its matched filter when the move is
+# uphill, else `x` and `D`.
+function _polish_step(z, coord, origin, x, h, D)
+    b0 = abs(_phase_sum(z, coord, origin, x))
+    am = abs(_phase_sum(z, coord, origin, x - h))
+    ap = abs(_phase_sum(z, coord, origin, x + h))
+    δ = _probe_step(am, b0, ap, h)
+    iszero(δ) && return x, D
+    Dn = _phase_sum(z, coord, origin, x + δ)
+    return abs(Dn) >= b0 ? (x + δ, Dn) : (x, D)
+end
+
+# The delay polish of `_polish_peak_exact!` on the time-collapsed vector `S`
+# alone, the rate held where `S` was collapsed: `(delay, D)` with `D` referred
+# to `f0`. A zero `delay_bin` leaves the delay at `delay0`.
+function _polish_delay(S, freqs, f0, delay0::Real, delay_bin::Real)
+    delay = delay0
+    D = _phase_sum(S, freqs, f0, delay)
+    h = delay_bin / 2
+    h > 0 || return delay, D
+    for _ in 1:4
+        delay, D = _polish_step(S, freqs, f0, delay, h, D)
+        h /= 2
+    end
+    return delay, D
 end
 
 # The polish's step from probes `am, b0, ap` at `−h, 0, +h`: the parabola vertex
@@ -891,7 +908,7 @@ end
 # `s` with `oversample` resolved to the Int the grid is actually built at, so
 # everything below `_search_axes` reads a concrete factor.
 _with_oversample(s::FringeSearch, oversample::Int) = FringeSearch(;
-    s.delay_window, s.rate_window, oversample, s.quad_interp, s.algorithm,
+    s.delay_window, s.rate_window, oversample, s.quad_interp, s.algorithm, s.steer_cells, s.readout,
 )
 
 # The hierarchical band geometry for `alg`, or `nothing` to run the single
@@ -1315,7 +1332,7 @@ function _fringe_map(X, Wm, freqs, times, f0, t0, opts::FringeSearch, ws::Fringe
     T = real(C)
     ax = _search_axes(freqs, times, opts, C)              # detection axes (honor opts.algorithm)
     axf = isnothing(ax.mbd) ? ax :                       # plane axes: always the full grid
-        _search_axes(freqs, times, FringeSearch(opts.delay_window, opts.rate_window, opts.oversample, opts.quad_interp, FullGrid(), opts.steer_cells), C)
+        _search_axes(freqs, times, FringeSearch(; opts.delay_window, opts.rate_window, opts.oversample, opts.quad_interp, algorithm = FullGrid(), opts.steer_cells, opts.readout), C)
     ncells = something(family_cells, _search_cells(axf, opts))
     _ensure_workspace!(ws, C, axf.nf_pad, axf.nt_pad)
     Wsum = _grid_visibilities!(ws, X, Wm, freqs, times, axf)

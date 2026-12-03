@@ -56,7 +56,7 @@ export Calibration, Fring
 # Axis names for every array Gustavo stores or returns, so scripts can index
 # and slice them without reaching into XRadio or `DimensionalData`.
 # `Ti` is DimensionalData's own dim, re-exported here for the same reason.
-export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, Scan, AntennaPair, FeedPair
+export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, Scan, AntennaPair, FeedPair, SpectralWindow
 # UVFITS entry: the reader and writer of a `ProcessingSet`.
 export load_uvfits, write_uvfits
 export GUSTAVO_VISIBILITY_SCHEMA, feed_pairs

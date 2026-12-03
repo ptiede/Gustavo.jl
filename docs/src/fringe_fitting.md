@@ -259,6 +259,31 @@ the full grid where the band geometry cannot support the factorization, in
 particular on an axis with fewer than two bands. Both paths use the same noise
 and detection statistics, so their detections are directly comparable.
 
+### Per-window readout
+
+`FringeSearch(; readout = PerSpectralWindow())` also measures each spectral
+window ``s`` at the joint peak ``(\hat\tau, \hat{\dot r})``. The plane is
+collapsed in time once at the joint rate,
+
+```math
+S(f) = \sum_t w(f,t)\, V(f,t)\, \exp\!\big(-2\pi i \hat{\dot r}(t - t_0)\big),
+```
+
+and each window's delay ``\tau_s`` maximizes
+``|D_s(\tau)| = |\sum_{f \in s} S(f) \exp(-2\pi i \tau (f - f_s))|`` by the same
+parabolic polish as the joint peak, started at ``\hat\tau`` and confined to
+about one resolution element ``1/B_s`` of the window. The window's phase is
+``\arg D_s(\tau_s)``, referred to its mean frequency ``f_s`` and the epoch
+``t_0``; its amplitude and SNR are ``|D_s|/\sum w`` and
+``|D_s|/\sqrt{\sum w}``, with the sums over the window's samples.
+
+The joint detection is not changed, so every window shares its rate and
+`pfa`. When the windows are aligned, the joint matched filter is the coherent
+sum of the window filters, and the joint SNR is the windows' SNRs added in
+quadrature, ``\sqrt{N}`` times the per-window SNR for ``N`` equal windows. A
+phase or delay offset between windows lowers the joint SNR below that sum,
+and the per-window readout measures those offsets.
+
 ## Detection statistics
 
 ### Noise model

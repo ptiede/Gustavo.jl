@@ -14,13 +14,18 @@ Each stack's metadata records the scan: `scan` (its name), `epoch` (its mean
 time), `geom` (its [`DataGeometry`](@ref)), `search`, `ncells` (the trial count
 of the recorded `pfa`), `freq_mean`, and `freq_rms` and `time_rms` (the RMS
 spreads of its channels and times, which set the uncertainty of a delay and a
-rate).
+rate), and `windows`: `nothing`, or with `search.readout = PerSpectralWindow()`
+the stack's per-window layers (see [`Fring.search_scan`](@ref)) and, per
+window in `SpectralWindow` order, its `name`, `channels` (positions in
+`geom.channel_freqs`), mean frequency `f0` and `freq_rms`.
 
 With `at`, a [`CalibrationSolution`](@ref) holding delay and rate terms, every
 cell is instead measured at the delay and rate `at` predicts for it
 (`τ_{a,fa} − τ_{b,fb}`), so a fringe too weak for the blind search is still
-measured. Its `pfa` is over `search.steer_cells` trials. A cell is `NaN` where
-`at` holds no constrained value for either station's feed in the scan.
+measured, without a blind search. Its `pfa` is over `search.steer_cells`
+trials, and a per-window readout is taken at the predicted point. A cell is
+not `valid` where `at` holds no constrained value for either station's feed in
+the scan.
 """
 function StatsAPI.fit(
         search::Fring.FringeSearch, ps::XRadio.ProcessingSet;
@@ -42,19 +47,24 @@ function _search_one_scan(search::Fring.FringeSearch, group::XRadio.ProcessingSe
     geom = DataGeometry(group)
     gc = Fring._GroupCells(group, geom)
     epoch = sum(gc.times) / length(gc.times)
-    res = Fring.search_scan(gc, geom, search; executor, t0 = epoch)
     scan = only(geom.scan_names)
     meta = (;
         scan, epoch, geom, search, ncells = Fring._family_cells(gc, search),
         freq_mean = sum(gc.freqs) / length(gc.freqs),
         freq_rms = Fring._rms_spread(gc.freqs), time_rms = Fring._rms_spread(gc.times),
+        windows = _window_meta(Fring._readout_windows(search.readout, gc, geom)),
     )
-    isnothing(at) && return DimensionalData.rebuild(res; metadata = meta)
-    delay, rate = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
-    s = Fring.steer_scan(gc, res, geom.f0, epoch, delay, rate; cells = search.steer_cells, executor)
-    valid = res.valid .& .!isnan.(s.snr)
-    return DimensionalData.DimStack((; s..., valid); metadata = merge(meta, (; ncells = search.steer_cells)))
+    if isnothing(at)
+        res = Fring.search_scan(gc, geom, search; executor, t0 = epoch)
+        return DimensionalData.rebuild(res; metadata = meta)
+    end
+    predicted = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
+    res = Fring.steer_scan(gc, geom, search, predicted; executor, t0 = epoch)
+    return DimensionalData.rebuild(res; metadata = merge(meta, (; ncells = search.steer_cells)))
 end
+
+_window_meta(::Nothing) = nothing
+_window_meta(windows) = [(; w.name, w.channels, w.f0, w.freq_rms) for w in windows]
 
 # The station delay and rate `sol` predicts in scan `name`, over
 # `AntennaName(antennas) × Feed(1:nfeed)`: `NaN` for a station or feed the
@@ -82,13 +92,13 @@ function _predicted_terms(sol::CalibrationSolution, name, antennas, nfeed)
     # A dense θ reads an unconstrained station as an identity 0, which would
     # put a prediction where the solution has none.
     flagged = _solution_flag_sets(sol)
-    isnothing(flagged) && return delay, rate
+    isnothing(flagged) && return (; delay, rate)
     for (a, f, k, _) in flagged
         (k == s && a in antennas && f <= nfeed) || continue
         delay[AntennaName(At(a)), Feed(At(f))] = NaN
         rate[AntennaName(At(a)), Feed(At(f))] = NaN
     end
-    return delay, rate
+    return (; delay, rate)
 end
 
 """
