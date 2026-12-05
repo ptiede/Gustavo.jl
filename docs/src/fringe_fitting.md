@@ -523,7 +523,7 @@ neither the data nor an earlier rule fix:
 3. Within a station, per phase component and time segment: its first feed's
    phases have zero circular mean over the frequency segments, and each other
    feed's differences from the first have zero circular mean (see
-   [Phase per frequency segment](@ref)).
+   [Phase per frequency segment](@ref fringe-window-phase)).
 4. A feed's offset from feed 1 that no detection relates is zero, at the
    gauge's reference stations first.
 

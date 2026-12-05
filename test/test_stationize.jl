@@ -348,7 +348,7 @@ end
     nant = 5
     bl = [(1, 2), (1, 3), (2, 3), (4, 5), (3, 4)]
     pols = [(1, 1), (1, 2), (2, 1), (2, 2)]
-    τ = 1.0e-9 .* randn(MersenneTwister(0x0f1), nant, 2)
+    τ = 1.0e-9 .* randn(MersenneTwister(0x00f1), nant, 2)
     D = inject_detections(bl, pols, τ, zeros(nant, 2); snr = 100.0)
     for p in eachindex(pols)
         d = D[end, p]
