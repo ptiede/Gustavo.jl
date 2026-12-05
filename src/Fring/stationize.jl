@@ -1136,10 +1136,15 @@ end
 # incidence `As`, weights `w`) and prior rows on the gauge's feasible set
 # `x0 + Z·y`, and the Cholesky factor `F` of the reduced normal matrix
 # `Z'HZ`, from which `_covariance` reads the posterior covariance.
+#
+# `H` is one product over the stacked rows, so its pattern holds every pair of
+# unknowns a row couples even where the row's weight is zero: a sparse sum
+# drops the entries that come out zero, and `_covariance` reads the inverse
+# only on the pattern.
 function _gauge_solve(As, w, rows, basis)
     (; Z, x0) = basis
     M = rows.prior.M
-    H = transpose(As) * Diagonal(w) * As + transpose(M) * M
+    H = transpose([As; M]) * Diagonal([w; ones(eltype(w), size(M, 1))]) * [As; M]
     g = transpose(As) * (w .* rows.val) + transpose(M) * rows.prior.rhs
     K = Symmetric(transpose(Z) * H * Z)
     F = cholesky(K; check = false)
@@ -1182,7 +1187,10 @@ end
 function _lower_entry(S, i, k)
     j, m = minmax(i, k)
     r = nzrange(S, j)
-    return nonzeros(S)[r[searchsortedfirst(view(rowvals(S), r), m)]]
+    p = searchsortedfirst(view(rowvals(S), r), m)
+    (p <= length(r) && rowvals(S)[r[p]] == m) ||
+        error("entry ($m, $j) is outside the stored pattern of the factor")
+    return nonzeros(S)[r[p]]
 end
 
 # The posterior covariance `Z (Z'HZ)⁻¹ Z'` of the station values from the
