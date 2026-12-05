@@ -10,6 +10,7 @@ using XRadio: BaselineID, Frequency, Polarization, AntennaName
 @dim Scan "Scan index"
 @dim AntennaPair "Antenna pair (antenna names)"
 @dim FeedPair "Feed pair (receptor indices)"
+@dim SpectralWindow "Spectral window (window names)"
 
 # The `(Frequency, Ti)` plane of layer `L` at baseline `bi` and product `p`, in
 # that axis order whatever order `L` is stored in.

@@ -14,13 +14,18 @@ Each stack's metadata records the scan: `scan` (its name), `epoch` (its mean
 time), `geom` (its [`DataGeometry`](@ref)), `search`, `ncells` (the trial count
 of the recorded `pfa`), `freq_mean`, and `freq_rms` and `time_rms` (the RMS
 spreads of its channels and times, which set the uncertainty of a delay and a
-rate).
+rate), and `windows`: `nothing`, or with `search.readout = PerSpectralWindow()`
+the stack's per-window layers (see [`Fring.search_scan`](@ref)) and, per
+window in `SpectralWindow` order, its `name`, `channels` (positions in
+`geom.channel_freqs`), mean frequency `f0` and `freq_rms`.
 
 With `at`, a [`CalibrationSolution`](@ref) holding delay and rate terms, every
 cell is instead measured at the delay and rate `at` predicts for it
 (`τ_{a,fa} − τ_{b,fb}`), so a fringe too weak for the blind search is still
-measured. Its `pfa` is over `search.steer_cells` trials. A cell is `NaN` where
-`at` holds no constrained value for either station's feed in the scan.
+measured, without a blind search. Its `pfa` is over `search.steer_cells`
+trials, and a per-window readout is taken at the predicted point. A cell is
+not `valid` where `at` holds no constrained value for either station's feed in
+the scan.
 """
 function StatsAPI.fit(
         search::Fring.FringeSearch, ps::XRadio.ProcessingSet;
@@ -42,19 +47,24 @@ function _search_one_scan(search::Fring.FringeSearch, group::XRadio.ProcessingSe
     geom = DataGeometry(group)
     gc = Fring._GroupCells(group, geom)
     epoch = sum(gc.times) / length(gc.times)
-    res = Fring.search_scan(gc, geom, search; executor, t0 = epoch)
     scan = only(geom.scan_names)
     meta = (;
         scan, epoch, geom, search, ncells = Fring._family_cells(gc, search),
         freq_mean = sum(gc.freqs) / length(gc.freqs),
         freq_rms = Fring._rms_spread(gc.freqs), time_rms = Fring._rms_spread(gc.times),
+        windows = _window_meta(Fring._readout_windows(search.readout, gc, geom)),
     )
-    isnothing(at) && return DimensionalData.rebuild(res; metadata = meta)
-    delay, rate = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
-    s = Fring.steer_scan(gc, res, geom.f0, epoch, delay, rate; cells = search.steer_cells, executor)
-    valid = res.valid .& .!isnan.(s.snr)
-    return DimensionalData.DimStack((; s..., valid); metadata = merge(meta, (; ncells = search.steer_cells)))
+    if isnothing(at)
+        res = Fring.search_scan(gc, geom, search; executor, t0 = epoch)
+        return DimensionalData.rebuild(res; metadata = meta)
+    end
+    predicted = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
+    res = Fring.steer_scan(gc, geom, search, predicted; executor, t0 = epoch)
+    return DimensionalData.rebuild(res; metadata = merge(meta, (; ncells = search.steer_cells)))
 end
+
+_window_meta(::Nothing) = nothing
+_window_meta(windows) = [(; w.name, w.channels, w.f0, w.freq_rms) for w in windows]
 
 # The station delay and rate `sol` predicts in scan `name`, over
 # `AntennaName(antennas) × Feed(1:nfeed)`: `NaN` for a station or feed the
@@ -82,13 +92,13 @@ function _predicted_terms(sol::CalibrationSolution, name, antennas, nfeed)
     # A dense θ reads an unconstrained station as an identity 0, which would
     # put a prediction where the solution has none.
     flagged = _solution_flag_sets(sol)
-    isnothing(flagged) && return delay, rate
-    for (a, f, k) in flagged
+    isnothing(flagged) && return (; delay, rate)
+    for (a, f, k, _) in flagged
         (k == s && a in antennas && f <= nfeed) || continue
         delay[AntennaName(At(a)), Feed(At(f))] = NaN
         rate[AntennaName(At(a)), Feed(At(f))] = NaN
     end
-    return delay, rate
+    return (; delay, rate)
 end
 
 """
@@ -115,10 +125,13 @@ dets = reduce(vcat, values(mapsets(g -> fit(FringeSearch(), g), groupby(ps, BySc
 sol = fit(FringeClosure(; model = default_fringe_model(; rel_time = GlobalTime())), dets)
 ```
 
-The models it fits: a `Delay` or `Rate` spanning the whole band
-(`Frequency = GlobalFrequency()`), under any feed scope, with a time
-segmentation no finer than a scan, and with no prior or a `RandomWalkPrior`,
-`OUPrior` or `CARMAPrior` along `Ti` with numbers for hyperparameters. Such a
+The models it fits: a `Delay`, `Rate` or `ConstantTerm` (a phase), under any
+feed scope, with a time segmentation no finer than a scan, and with no prior or
+a `RandomWalkPrior`, `OUPrior` or `CARMAPrior` along `Ti` with numbers for
+hyperparameters. A component split in frequency (`PerSpectralWindow`,
+`FreqGroups`) takes each detection in the segment its searched channels fall
+in, so its segments must be searched apart, and a detection spanning several
+of its segments is an error. Such a
 prior ties the component's values across its time segments, and so couples the
 scans: a segment no accepted detection constrains takes the prior's
 interpolation of its neighbors rather than being flagged. A drifting
@@ -130,14 +143,43 @@ rel_drift = GainComponent(Delay(); Ti = PerScan(), Feed = ExceptFeed(1),
                           prior = OUPrior(; scale = 3600.0, σ = 3.0e-11))
 model = merge(default_fringe_model(); phase = (; rel_delay, rel_drift))
 ```
- A segmentation that splits a scan (a
-`TimeBlocks` shorter than the scans, `PerIntegration`) asks for values the
-search does not measure and is rejected. It fits no constant phase, no
-dispersion (`Dispersion`) and no per-band-group delay (a `FreqGroups`-segmented
-`Delay`).
+A segmentation that splits a scan (a `TimeBlocks` shorter than the scans,
+`PerIntegration`) asks for values the search does not measure and is
+rejected, as is a dispersion (`Dispersion`).
 
-The solution's info holds `ncomp`, the number of fringe groups the detections
-form, and the `(station, feed, scan)` triples no accepted detection constrains
+A phase is fit only split in frequency, and needs a `PinAntenna` gauge. Each
+baseline also carries a source phase per scan and feed pair, the same in every
+segment, which absorbs a constant added to every segment of one station's
+feed. The closure fixes what the detections leave free by explicit rules:
+across stations, the gauge's reference station is zero (a delay or rate may
+instead sum to zero, `ZeroSumPhase`); within a station, its first feed's
+phases have zero circular mean over the segments, and each other feed's
+differences from the first have zero circular mean; a feed offset no detection
+relates is zero. A direction no rule fixes is an error. The band-wide phase is
+left with the source, for [`Adhoc`](@ref) or self-calibration. Searching each
+spectral window of a scan on its own, a per-window delay and phase beside a
+band-wide rate is
+
+```julia
+scan_window(ms) = map(l -> (; l..., window = XRadio.spectralwindow(ms)), ByScan()(ms))
+dets = reduce(vcat, values(mapsets(g -> fit(FringeSearch(), g), groupby(ps, scan_window))))
+model = GainModel(; phase = (;
+    delay = GainComponent(Delay(); Ti = PerScan(), Frequency = PerSpectralWindow(), Feed = SharedFeeds()),
+    rel_delay = GainComponent(Delay(); Ti = GlobalTime(), Frequency = PerSpectralWindow(), Feed = ExceptFeed(1)),
+    rate = GainComponent(Rate(); Ti = PerScan(), Feed = SharedFeeds()),
+    phase = GainComponent(ConstantTerm(); Ti = PerScan(), Frequency = PerSpectralWindow(), Feed = PerFeed()),
+))
+sol = fit(FringeClosure(; model, gauge = PinAntenna("A1", "A2")), dets)
+```
+
+Delays, rates and phases are solved together, so the model decides what each
+learns from: window phases free every scan absorb the phase change across
+windows, while window phases fixed over the track (`Ti = GlobalTime()`) leave
+it to a band-wide delay.
+
+The solution's info holds `ncomp`, the number of free directions the accepted
+delay detections leave (one per fringe group, plus one per offset between
+feeds that no detection relates), and the `(station, feed, scan)` triples no accepted detection constrains
 (`flagged_ant`, `flagged_feed`, `flagged_scan`), which [`calibrate!`](@ref)
 flags.
 """
@@ -147,8 +189,23 @@ Base.@kwdef struct FringeClosure{M <: GainModel, C <: Fring.Stationization, G <:
     gauge::G = ZeroSumPhase()
     function FringeClosure(model::M, closure::C, gauge::G) where {M, C, G}
         _check_solver_gauge(gauge, model)
+        _check_closure_gauge(gauge, model)
         return new{M, C, G}(model, closure, gauge)
     end
+end
+
+# A phase's free directions are fixed against a reference station; a delay's or
+# rate's against one or by a zero sum.
+function _check_closure_gauge(gauge, model::GainModel)
+    for (_, tree) in _antenna_variants(model)
+        for path in Calibration._leaf_paths(tree.phase)
+            comp = foldl(getindex, path; init = tree.phase)
+            g = Calibration._gauge_for(gauge, (:phase, path...))
+            ok = comp.term isa ConstantTerm ? g isa PinAntenna : g isa Union{PinAntenna, ZeroSumPhase}
+            ok || throw(Fring._closure_gauge_error((:phase, path...), g, comp.term isa ConstantTerm ? "phase" : "delay or rate"))
+        end
+    end
+    return nothing
 end
 
 # One search per scan yields one delay and rate per scan, written to the
@@ -168,23 +225,41 @@ function StatsAPI.fit(c::FringeClosure, dets::AbstractVector; exec::ExecutionCon
     layout = plan_parameters(model, geom.antennas, geom; require_nonempty = false)
     θ = zeros(layout.nθ)
     stageB = Fring.fringe_stage_components(model, layout)
+    for (plan, kind) in stageB
+        kind === :phase && plan.shape.Frequency == 1 && throw(
+            ArgumentError(
+                "FringeClosure: the constant phase $(join(plan.path, '.')) takes one value across " *
+                    "the band, where each baseline's source phase absorbs it. Split it in frequency " *
+                    "(e.g. `Frequency = PerSpectralWindow()`) and search each segment on its own.",
+            ),
+        )
+    end
     has_rate = any(k -> last(k) === :rate, stageB)
     scans = map(d -> _closure_scan(d, geom, has_rate), dets)
+    scan_of(k) = geom.scan_of_time[Fring._scan_ti(scans[k])]
+    # The detections of one scan, from searches of different frequency
+    # segments, share its source phase and any band-wide component.
+    by_scan = OrderedDict{Int, Vector{Int}}()
+    foreach(k -> push!(get!(by_scan, scan_of(k), Int[]), k), eachindex(scans))
     # A mixture's floors and outlier fractions are shared by every scan.
     per_scan = _closes_per_scan(c.model) && !(c.closure.loss isa Fring.OutlierMixture)
-    blocks = per_scan ? [[k] for k in eachindex(scans)] : [collect(eachindex(scans))]
+    blocks = per_scan ? collect(values(by_scan)) : [collect(eachindex(scans))]
     results = _scheduled_map(blocks, ones(Int, length(blocks)); executor = outer_executor(exec)) do ks
         block = scans[ks]
-        ncomp, covered, unlinked, fits = Fring.solve_antenna_systems!(θ, block, stageB, geom.antennas; gauge, opts = c.closure, geom.times)
+        ncomp, covered, unlinked, fits, unsettled = Fring.solve_antenna_systems!(θ, block, stageB, geom.antennas; gauge, opts = c.closure, geom.times, geom.scan_of_time)
         scan_name(si) = geom.scan_names[geom.scan_of_time[Fring._scan_ti(block[si])]]
         (;
             ncomp, fits, flags = Fring.unconstrained_flags(block, covered, geom),
             unlinked = Tuple{Symbol, String}[(kind, scan_name(si)) for (kind, si) in unlinked],
+            unsettled = String[scan_name(si) for si in unsettled],
         )
     end
     _warn_unlinked(reduce(vcat, (r.unlinked for r in results)))
+    moving = sort!(unique(reduce(vcat, (r.unsettled for r in results))))
+    isempty(moving) || @warn "FringeClosure: phase rows of scans $(join(moving, ", ")) still moved by a " *
+        "turn after $(Fring._MAX_UNWRAP_SOLVES) solves; their last solution is kept"
     flags = reduce(vcat, (r.flags for r in results))
-    info = (; nscan = length(dets), ncomp = sum(r.ncomp for r in results), Fring.flag_table(flags)...)
+    info = (; nscan = length(by_scan), ncomp = sum(r.ncomp for r in results), Fring.flag_table(flags)...)
     em = mapreduce(r -> r.fits, merge, results)
     if !isempty(em)
         _warn_em(em, geom, dets)
@@ -232,11 +307,11 @@ end
 # (station, feed) has that the station values more likely do not explain, with
 # their median offset from the solution as that station sees it.
 function _warn_em(em, geom, dets)
+    all(fit -> fit.converged, values(em)) || @warn "FringeClosure: the closure's EM did not converge; raise " *
+        "`Stationization(; max_em_iterations)`"
     for (kind, fit) in em
-        fit.converged || @warn "FringeClosure: the $kind solve's EM did not converge; raise " *
-            "`Stationization(; max_em_iterations)`"
         isempty(fit.outliers) && continue
-        unit, scale = kind === :delay ? ("ns", 1.0e9) : ("mHz", 1.0e3)
+        unit, scale = kind === :delay ? ("ns", 1.0e9) : kind === :rate ? ("mHz", 1.0e3) : ("deg", 180 / π)
         offsets = Dict{Tuple{String, Int, Bool}, Vector{Float64}}()
         for r in fit.outliers, (st, f, sign) in ((r.sta_a, r.feed_a, 1), (r.sta_b, r.feed_b, -1))
             push!(get!(offsets, (geom.antennas[st], f, r.feed_a == r.feed_b), Float64[]), sign * scale * r.residual)
@@ -268,17 +343,18 @@ end
 # `c`'s model, once every component is one the closure fits on `geom`.
 _vetted_model(c::FringeClosure, geom::DataGeometry) = _vet_model(
     c, c.model,
-    "It fits a `Delay` or `Rate` on `Frequency = GlobalFrequency()` with a time " *
-        "segmentation no finer than the data's scans: the search measures one value per " *
-        "scan, so a segmentation that splits a scan (`PerIntegration`, or `TimeBlocks` " *
-        "shorter than a scan) leaves columns unmeasured. It fits no dispersion (`Dispersion`) " *
-        "or per-band-group delay (a `FreqGroups`-segmented `Delay`). See `FringeClosure`.",
+    "It fits a `Delay`, `Rate` or `ConstantTerm` with a time segmentation no finer than " *
+        "the data's scans: the search measures one value per scan, so a segmentation that " *
+        "splits a scan (`PerIntegration`, or `TimeBlocks` shorter than a scan) leaves columns " *
+        "unmeasured. It fits no dispersion (`Dispersion`). See `FringeClosure`.",
     (; geom),
 )
 
 # A scan's detections as the station solve reads them: placed at the closure
 # geometry's time index of the scan's first epoch, with the lever arms that set
-# the delay and rate uncertainties.
+# the delay and rate uncertainties, the searched channels as positions in the
+# closure geometry, and the frequency and epoch the phases are referenced to;
+# likewise each read-out window's channels.
 function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
     meta = metadata(d)
     (has_rate && length(meta.geom.times) < 2) && throw(
@@ -289,7 +365,14 @@ function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
         ),
     )
     ti = Calibration._time_index(geom, first(meta.geom.times))
-    return Fring._with_ti(d, ti; meta.freq_mean, meta.freq_rms, meta.time_rms, meta.search.delay_window, meta.search.rate_window)
+    position = Dict(f => c for (c, f) in pairs(geom.channel_freqs))
+    channels = [position[f] for f in meta.geom.channel_freqs]
+    windows = get(meta, :windows, nothing)
+    windows = isnothing(windows) ? nothing : [(; w..., channels = channels[w.channels]) for w in windows]
+    return Fring._with_ti(
+        d, ti; meta.freq_mean, meta.freq_rms, meta.time_rms, meta.search.delay_window, meta.search.rate_window,
+        channels, f0 = meta.geom.f0, meta.epoch, windows,
+    )
 end
 
 # A model of per-scan components without priors holds no column or prior row two
@@ -311,7 +394,7 @@ function _warn_unlinked(unlinked)
     end
     lines = ["scan $scan: $(join(sort!(unique(kinds)), ", "))" for (scan, kinds) in sort!(collect(byscan); by = first)]
     @warn "FringeClosure: no accepted detection relates different feeds of a fringe group, so the " *
-        "offset between its feeds is not measured; the gauge sets it to zero at its preferred antenna. " *
+        "offset between its feeds is not measured; it is set with the other free directions, by the gauge. " *
         "Detections relating different feeds (`fringe_detections`) or `closure.pfa_max` decide this.\n" *
         join(lines, "\n")
     return nothing

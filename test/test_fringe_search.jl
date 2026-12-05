@@ -669,8 +669,8 @@ end
     end
     delay[AntennaName(At("A1")), Gustavo.Feed(1)] = res[:delay][cell...]
     rate[AntennaName(At("A1")), Gustavo.Feed(1)] = res[:rate][cell...]
-    s = FR.steer_scan(ps, geom, res, geom.f0, geom.t0, delay, rate)
-    @test eltype(s.amp) === Float32
-    @test s.amp[cell...] ≈ res[:amp][cell...] rtol = 1.0e-5
-    @test s.snr[cell...] ≈ res[:snr][cell...] rtol = 1.0e-5
+    s = FR.steer_scan(ps, geom, FR.FringeSearch(), (; delay, rate))
+    @test eltype(s[:amp]) === Float32
+    @test s[:amp][cell...] ≈ res[:amp][cell...] rtol = 1.0e-5
+    @test s[:snr][cell...] ≈ res[:snr][cell...] rtol = 1.0e-5
 end
