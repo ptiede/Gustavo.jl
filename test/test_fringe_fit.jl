@@ -579,6 +579,25 @@ end
     @test_logs Gustavo._warn_em(unexplained(false), geom, leaky, mixture.pfa_max)
 end
 
+@testset "OutlierMixture weights explained detections as least squares does" begin
+    ps, _ = _build_fringe_ps(; nscans = 4, noise = 1.0, eltype = ComplexF64)
+    dets = fit(FringeSearch(), ps)
+    # Every detection is off by 0.02 ns that no station delay fits, and A1-A2
+    # is 30 times stronger than the rest, far beyond that error's reach.
+    rng = Random.MersenneTwister(7)
+    for d in dets, (a, b) in lookup(d, AntennaPair), f in lookup(d, FeedPair)
+        cell = (AntennaPair(At((a, b))), FeedPair(At(f)))
+        d.valid[cell...] || continue
+        d.delay[cell...] += 2.0e-11 * randn(rng)
+        (a, b) == ("A1", "A2") && (d.snr[cell...] *= 30)
+    end
+    solve(loss) = fit(FringeClosure(; gauge = PinAntenna(1), closure = Stationization(; loss)), dets)
+    delay(sol) = parent(FP.fringe_antenna_solutions(sol).delay)
+    mixture = solve(OutlierMixture())
+    @test mixture.info.mixture.delay.same_feed.floor > 1.0e-11
+    @test maximum(abs, delay(mixture) .- delay(solve(FP.LeastSquares()))) < 1.0e-15
+end
+
 @testset "a station whose detections are all unexplained is unflagged and uncorrected" begin
     ps, _ = _build_fringe_ps(; nscans = 4, noise = 1.0, eltype = ComplexF64)
     dets = fit(FringeSearch(), ps)

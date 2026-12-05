@@ -74,9 +74,12 @@ Each detection is either explained by the station values, with its noise
 model's variance plus a floor `s_c²`, or not, at probability `π_c`, with a
 value spread evenly over the delay or rate window its search covered, or the
 turn for a phase. The class `c` is the row's observable and whether the
-detection relates the same feed index on its two stations or different ones. `s_c` and `π_c` are estimated by EM along with the station
-values, which a detection then weights by its probability of being explained,
-starting from the [`SoftL1`](@ref) solution; no detection leaves the system.
+detection relates the same feed index on its two stations or different ones.
+`s_c` and `π_c` are estimated by EM along with the station values, starting
+from the [`SoftL1`](@ref) solution; no detection leaves the system. The floor
+enters only the probability of being explained: the station values weight a
+detection by that probability over its noise variance, so explained detections
+keep their relative weights as under [`LeastSquares`](@ref).
 An accepted detection (`pfa ≤ pfa_max`) more likely unexplained than not is
 reported.
 
@@ -977,8 +980,9 @@ models, from the weights `w` of the starting solve. Under
 noise variance `σ² = 1/rw` and its class's floor `s_c²`. Each cycle's E-step
 gives each row's probability `γ` of being unexplained, from its residual `e`
 against `x`: `π_c/W` (`W` its search's `width`) against `(1 − π_c)·N(e; 0, f)`;
-then the Gaussian posterior of `x`, `x̂` and `Σ`, with each row weighted by
-`(1 − γ)/f`. The M-step sets `π_c` to the mean `γ` of its class and `s_c²` to
+then the station values `x̂` and their covariance `Σ`, with each row weighted
+by `(1 − γ)/σ²`, so the floor sets which rows are explained and not how much
+an explained row counts. The M-step sets `π_c` to the mean `γ` of its class and `s_c²` to
 the mean over the class, weighted by `1 − γ`, of the floor's posterior second
 moment, `s²(f − s²)/f + (s²/f)²(e² + v)` with `e` against `x̂` and `v` the
 variance of the row's fitted value (Henderson's variance-component step); and
@@ -1046,7 +1050,7 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
                 kept[r], fault[r], noise[r] = p ./ total
                 γ[r] = (p[2] + p[3]) / total
             end
-            wts .= kept ./ f
+            wts .= kept ./ σ2
         elseif mixture
             for r in eachindex(resid, γ, kept)
                 c = class[r]
@@ -1055,7 +1059,7 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
                 γ[r] = inv(1 + exp(inlier - outlier))
                 kept[r] = inv(1 + exp(outlier - inlier))
             end
-            wts .= kept ./ f
+            wts .= kept ./ σ2
         elseif !(loss isa LeastSquares)
             _irls_weights!(wts, rw, loss, opts.loss_scale, resid)
         end
