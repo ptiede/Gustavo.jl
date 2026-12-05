@@ -20,7 +20,7 @@ using OptimizationLBFGSB: LBFGSB
 import SelectedInversion
 using OrderedCollections: OrderedDict
 using DensityInterface: logdensityof
-using Distributions: LogNormal, Chisq, ccdf
+using Distributions: LogNormal, Chisq, ccdf, Rician, logpdf
 using ..Calibration: ComponentPlan, GeometryWindow,
     _flatten_components, _component_leaf, _feed_node, nfeed_blocks, nparams_per_block, _block_index, component_is_per_scan,
     _segment_lookup, _frequency_segment_lookup, _time_segment_lookup,

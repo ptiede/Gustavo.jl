@@ -629,3 +629,155 @@ end
     save_solution(path, sol)
     @test load_solution(path).info.priors.rel_drift == priors
 end
+
+@testset "peak-height densities" begin
+    FR = Gustavo.Fring
+    trapz(f, xs) = sum((f(xs[i]) + f(xs[i + 1])) / 2 * (xs[i + 1] - xs[i]) for i in firstindex(xs):(lastindex(xs) - 1))
+    for n in (1.0, 9.0, 696.0)
+        p0(s) = exp(FR._log_noise_peak_density(s, n))
+        @test trapz(p0, range(1.0e-6, 12.0; length = 120_001)) ≈ 1 atol = 1.0e-6
+        for s in (3.0, 5.0, 6.5)
+            @test trapz(p0, range(s, 14.0; length = 100_001)) ≈ 1 - (1 - exp(-s^2 / 2))^n rtol = 1.0e-6
+        end
+    end
+    for ρmax in (3.0, 50.0)
+        p1(s) = exp(FR._log_signal_peak_density(s, ρmax))
+        @test trapz(p1, range(1.0e-6, ρmax + 15; length = 20_001)) ≈ 1 atol = 1.0e-4
+    end
+    @test_throws "trial count of at least 1, got 0.5" FR._log_noise_peak_density(5.0, 0.5)
+    @test_throws "peak SNR must be positive and finite, got 0.0" FR._log_noise_peak_density(0.0, 10.0)
+    @test_throws "upper bound above 1, got 1.0" FR._log_signal_peak_density(0.5, 1.0)
+    @test_throws "below the largest detection SNR in the system, 8.0" FR._peak_log_densities([5.0, 8.0], [10.0, 10.0], 7.0)
+end
+
+# The detections `dets` with the layers of each cell `edit(k, d, a, b, f)`
+# names, for scan `k`'s stack `d`, set to its values, and a new `snr`'s `pfa`
+# that of its search.
+function _with_cells(edit, dets)
+    edited = deepcopy(dets)
+    for (k, d) in pairs(edited), (a, b) in lookup(d, AntennaPair), f in lookup(d, FeedPair)
+        new = edit(k, d, a, b, f)
+        isnothing(new) && continue
+        cell = (AntennaPair(At((a, b))), FeedPair(At(f)))
+        for (layer, v) in pairs(new)
+            d[layer][cell...] = v
+        end
+        haskey(new, :snr) && (d.pfa[cell...] = Gustavo.Fring.fringe_pfa(new.snr, metadata(d).ncells))
+    end
+    return edited
+end
+
+_fringe_delays(sol) = parent(FP.fringe_antenna_solutions(sol).delay)
+
+@testset "a peak-height mixture classes noise peaks as noise" begin
+    ps, _ = _build_fringe_ps(; nscans = 4, noise = 1.0, eltype = ComplexF64)
+    dets = fit(FringeSearch(), ps)
+    for d in dets
+        m = metadata(d)
+        @test m.search_cells * length(lookup(d, AntennaPair)) * length(lookup(d, FeedPair)) == m.ncells
+    end
+    rng = StableRNG(7)
+    # Half the cross-hand cells hold a noise peak anywhere in the windows, its
+    # SNR the largest of its search's cells under noise.
+    noisy = Set(
+        (k, a, b, f) for (k, d) in pairs(dets) for (a, b) in lookup(d, AntennaPair) for f in lookup(d, FeedPair)
+            if f[1] != f[2] && rand(rng) < 0.5
+    )
+    anywhere(rng, (lo, hi)) = lo + (hi - lo) * rand(rng)
+    noise_peak(rng, n) = sqrt(-2 * log(-expm1(log(rand(rng)) / n)))
+    peaks = _with_cells(dets) do k, d, a, b, f
+        (k, a, b, f) in noisy || return nothing
+        m = metadata(d)
+        (; delay = anywhere(rng, m.search.delay_window), rate = anywhere(rng, m.search.rate_window), snr = noise_peak(rng, m.search_cells))
+    end
+    dropped = _with_cells((k, d, a, b, f) -> (k, a, b, f) in noisy ? (; valid = false) : nothing, dets)
+    closure = Stationization(; loss = OutlierMixture(; peak_height = true))
+    @test all(d -> all(>(closure.pfa_max), d.pfa[d.snr .< 6]), peaks)
+    sol = fit(FringeClosure(; gauge = PinAntenna(1), closure), peaks)
+    clean = fit(FringeClosure(; gauge = PinAntenna(1), closure), dropped)
+    @test isempty(sol.info.faults.scan)
+    ndifferent = sum(d -> count(f -> f[1] != f[2], lookup(d, FeedPair)) * length(lookup(d, AntennaPair)), dets)
+    @test sol.info.mixture.delay.different_feed.noise_fraction ≈ length(noisy) / ndifferent atol = 0.01
+    @test _fringe_delays(sol) ≈ _fringe_delays(clean) atol = 1.0e-12
+end
+
+@testset "a peak-height mixture measures with weak detections" begin
+    ps, _ = _build_fringe_ps(; nscans = 4, noise = 1.0, eltype = ComplexF64)
+    dets = fit(FringeSearch(), ps)
+    mbd = FP.fringe_antenna_solutions(fit(FringeClosure(; gauge = PinAntenna(1)), dets)).delay
+    # Feed 2 sits `offset` from feed 1 for the whole track. Every detection
+    # on A3's feed 2 is weak but one, which errs by 3σ.
+    offset = Dict("A1" => 0.0, "A2" => 1.0e-9, "A3" => 2.0e-9, "A4" => -1.0e-9)
+    τ(k, a, f) = mbd[Gustavo.Scan(k), AntennaName(At(a)), Feed(At(1))] + (f == 2 ? offset[a] : 0.0)
+    σ(d, snr) = Gustavo.Fring._sigma_stat(:delay, snr, metadata(d).freq_rms, metadata(d).time_rms)
+    rng = StableRNG(11)
+    anchor = (1, ("A1", "A3"), (2, 2))
+    weak = _with_cells(dets) do k, d, a, b, f
+        delay = τ(k, a, f[1]) - τ(k, b, f[2])
+        ((a == "A3" && f[1] == 2) || (b == "A3" && f[2] == 2)) || return (; delay, snr = d.snr[AntennaPair(At((a, b))), FeedPair(At(f))])
+        (k, (a, b), f) == anchor && return (; delay = delay + 3 * σ(d, 7.0), snr = 7.0)
+        snr = 4.5 + rand(rng)
+        (; delay = delay + σ(d, snr) * randn(rng), snr)
+    end
+    dropped = _with_cells(weak) do k, d, a, b, f
+        d.pfa[AntennaPair(At((a, b))), FeedPair(At(f))] > Stationization().pfa_max ? (; valid = false) : nothing
+    end
+    @test sum(d -> count(>(Stationization().pfa_max), d.pfa), weak) == 4 * 3 * 2 - 1
+    model = default_fringe_model(; rel_time = GlobalTime())
+    err(closure, dets) = (d = _fringe_delays(fit(FringeClosure(; model, gauge = PinAntenna(1), closure), dets)); d[1, 3, 2] - d[1, 3, 1] - offset["A3"])
+    peak = abs(err(Stationization(; loss = OutlierMixture(; peak_height = true)), weak))
+    default = abs(err(Stationization(; loss = OutlierMixture()), weak))
+    alone = abs(err(Stationization(; loss = OutlierMixture(; peak_height = true)), dropped))
+    @test peak < σ(dets[1], 7.0)
+    @test peak < default / 3
+    @test peak < alone / 3
+end
+
+@testset "a peak-height mixture reports a faulty baseline" begin
+    ps, _ = _build_fringe_ps(; nscans = 4, noise = 1.0, eltype = ComplexF64)
+    dets = fit(FringeSearch(), ps)
+    # Every detection on A2–A3 sits 5 ns off.
+    faulty = _with_cells(dets) do k, d, a, b, f
+        (a, b) == ("A2", "A3") || return nothing
+        (; delay = d.delay[AntennaPair(At((a, b))), FeedPair(At(f))] + 5.0e-9)
+    end
+    dropped = _with_cells((k, d, a, b, f) -> (a, b) == ("A2", "A3") ? (; valid = false) : nothing, dets)
+    closure = Stationization(; loss = OutlierMixture(; peak_height = true))
+    sol = @test_logs (:warn, r"detections the delay solution finds faulty:[\s\S]*A2 feed 1, same-feed detections: 4 of 12 faults, median offset (4\.9|5\.0)\d* ns") match_mode = :any fit(
+        FringeClosure(; gauge = PinAntenna(1), closure), faulty,
+    )
+    faults = sol.info.faults
+    delay = faults.type .=== :delay
+    @test count(delay) == 16
+    @test all(==(("A2", "A3")), zip(faults.antenna_a[delay], faults.antenna_b[delay]))
+    @test sort!(unique(faults.scan[delay])) == ["1", "2", "3", "4"]
+    @test all(>(1 / 2), faults.probability)
+    @test all(r -> abs(r - 5.0e-9) < 3.0e-10, faults.residual[delay])
+    @test sol.info.mixture.delay.same_feed.fault_fraction ≈ 8 / 48 atol = 0.01
+    @test sol.info.mixture.delay.same_feed.outlier_fraction ≈ 8 / 48 atol = 0.01
+    clean = fit(FringeClosure(; gauge = PinAntenna(1), closure), dropped)
+    @test _fringe_delays(sol) ≈ _fringe_delays(clean) atol = 1.0e-12
+
+    path = tempname()
+    save_solution(path, sol)
+    @test load_solution(path).info.faults == faults
+
+    uncounted = [DimensionalData.rebuild(d; metadata = Base.structdiff(metadata(d), NamedTuple{(:search_cells,)})) for d in faulty]
+    @test_throws "records no `search_cells`" fit(FringeClosure(; gauge = PinAntenna(1), closure), uncounted)
+end
+
+@testset "a row whose weight underflows to zero still has its variance read" begin
+    # Along the chain A1–A2–A3–A4–A5 the factor has no fill, so only the A2–A5
+    # detections, 0.5 µs off and so at weight zero, relate A2 and A5.
+    ps, _ = _build_fringe_ps(; nant = 5, nscans = 2, noise = 1.0, eltype = ComplexF64)
+    dets = fit(FringeSearch(), ps)
+    chain = [("A1", "A2"), ("A2", "A3"), ("A3", "A4"), ("A4", "A5")]
+    far = _with_cells(dets) do k, d, a, b, f
+        (a, b) == ("A2", "A5") && return (; delay = d.delay[AntennaPair(At((a, b))), FeedPair(At(f))] + 5.0e-7)
+        (a, b) in chain ? nothing : (; valid = false)
+    end
+    for loss in (OutlierMixture(), OutlierMixture(; peak_height = true))
+        sol = fit(FringeClosure(; gauge = PinAntenna(1), closure = Stationization(; loss)), far)
+        @test all(isfinite, _fringe_delays(sol))
+    end
+end
