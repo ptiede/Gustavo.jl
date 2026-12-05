@@ -146,7 +146,7 @@ end
 end
 
 @testset "Stationize: the solve runs in the options' element type" begin
-    @test FR.Stationization() isa FR.Stationization{Float64, FR.SoftL1}
+    @test FR.Stationization() isa FR.Stationization{Float64, FR.LeastSquares}
     o32 = FR.Stationization(eltype = Float32, pfa_max = 1.0e-2, loss = FR.Huber())
     @test o32 isa FR.Stationization{Float32, FR.Huber}
     @test o32.pfa_max === 1.0f-2
@@ -835,9 +835,9 @@ end
         D[bi, p] = merge(D[bi, p], (; rate = alias, snr = snrs[b]))
     end
     strong_rates(sol) = maximum(abs(sol.rate[a, f] - sol.rate[b, f]) for (a, b) in ((1, 2), (2, 3)), f in 1:2)
-    @test strong_rates(stationize(D, bl, pols, 3)) < 4 * rate_sigma(117.0)
-    @test strong_rates(stationize(D, bl, pols, 3; opts = FR.Stationization(irls_iters = 5))) > 4 * rate_sigma(117.0)
-    @test strong_rates(stationize(D, bl, pols, 3; opts = FR.Stationization(systematic_delay_rate = 2.3e-15))) > 0.1
+    @test strong_rates(stationize(D, bl, pols, 3; opts = FR.Stationization(loss = FR.SoftL1()))) < 4 * rate_sigma(117.0)
+    @test strong_rates(stationize(D, bl, pols, 3; opts = FR.Stationization(loss = FR.SoftL1(), irls_iters = 5))) > 4 * rate_sigma(117.0)
+    @test strong_rates(stationize(D, bl, pols, 3; opts = FR.Stationization(loss = FR.SoftL1(), systematic_delay_rate = 2.3e-15))) > 0.1
 end
 
 @testset "Stationize: systematic floor constructor defaults" begin

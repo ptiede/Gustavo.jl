@@ -578,9 +578,10 @@ the accepted detections, and does not establish one itself.
 A false fringe is inconsistent with closure, so it appears as a large
 normalized residual ``z``. The systems are solved by iteratively reweighted
 least squares: after each solve a row's weight is multiplied by ``\rho'(u)`` at
-``u = (z/\mathrm{loss\_scale})^2`` for the chosen loss ([`SoftL1`](@ref) by
-default, ``\rho(u) = 2(\sqrt{1+u} - 1)``; [`LeastSquares`](@ref) disables the
-reweighting), and the system is re-solved. Because the weights come from the
+``u = (z/\mathrm{loss\_scale})^2`` for the chosen loss (for example
+[`SoftL1`](@ref), ``\rho(u) = 2(\sqrt{1+u} - 1)``), and the system is
+re-solved. The default, [`LeastSquares`](@ref), does no reweighting, so a false
+fringe that passes `pfa_max` keeps its full weight. Because the weights come from the
 noise model rather than from the spread of the residuals, `loss_scale`
 corresponds to the same effective threshold in units of ``\sigma`` whatever the
 size of the system. [`antenna_closure_residuals`](@ref) reports the residuals

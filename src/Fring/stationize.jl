@@ -11,7 +11,7 @@
 
 # ── Robust losses ───────────────────────────────────────────────────────────
 #
-# The station solves downweight inconsistent rows through a robust loss ρ on
+# A robust loss ρ downweights the station solves' inconsistent rows on
 # the normalized squared residual u = (z/f)², where z = resid·√w and f is the
 # loss scale. Because `w` is the noise model's inverse variance (`_row_weight`),
 # z is already in units of predicted σ and u is dimensionless. The scale must
@@ -21,8 +21,7 @@
 # exactly the weak scans that can least afford it.
 #
 # Each loss supplies `robust_weight(loss, u) = ρ′(u)`, the IRLS multiplier on a
-# row's weight. Conventions follow SciPy's `least_squares` loss family, which is
-# where EHT-HOPS's `soft_l1` choice comes from.
+# row's weight.
 
 """
     AbstractRobustLoss
@@ -38,7 +37,7 @@ abstract type AbstractRobustLoss end
     LeastSquares()
 
 No robust downweighting: every row keeps its full noise-model weight, and
-the solve is plain weighted least squares.
+the solve is plain weighted least squares. The default.
 """
 struct LeastSquares <: AbstractRobustLoss end
 
@@ -47,7 +46,7 @@ struct LeastSquares <: AbstractRobustLoss end
 
 Smooth L1: `ρ(u) = 2(√(1+u) − 1)`. Quadratic for `u ≪ 1` and linear far out, so
 a grossly inconsistent row contributes a bounded gradient instead of dominating
-the fit. The default, and EHT-HOPS's choice.
+the fit.
 """
 struct SoftL1 <: AbstractRobustLoss end
 
@@ -114,14 +113,13 @@ one.
 Every correlation product contributes a row to each system the model has;
 which parameters a row touches is set by the model's feed tying.
 
-`loss`/`loss_scale`/`irls_iters` control robust downweighting: after each
-solve, each row's weight is rescaled by
+`loss`/`loss_scale`/`irls_iters` control robust downweighting. The default
+`loss = LeastSquares()` does none. Under any other loss, after each solve, each row's weight is rescaled by
 `robust_weight(loss, (z/loss_scale)^2)` at its noise-normalized residual
 `z = resid·√w`, and the system re-solved, up to `irls_iters` times. A false
 fringe is closure-inconsistent, lands far out in `z`, and is suppressed.
 Weights come from the noise model rather than the residual spread, so
 `loss_scale` cuts at the same effective threshold whatever the system size.
-`loss = LeastSquares()` disables downweighting.
 
 `systematic_delay` (seconds), `systematic_delay_rate` (seconds per second) and
 `systematic_phase` (radians) are floors added in quadrature to a row's CRB
@@ -157,7 +155,7 @@ Stationization(; eltype::Type{<:AbstractFloat} = Float64, kw...) = Stationizatio
 
 function Stationization{T}(;
         pfa_max = 1.0e-4, weak_sys_scale = 1.0e3,
-        loss = SoftL1(), loss_scale = 8.0, irls_iters = 20,
+        loss = LeastSquares(), loss_scale = 8.0, irls_iters = 20,
         systematic_delay = 0.0, systematic_delay_rate = 0.0, systematic_phase = 0.0,
         max_em_iterations = 200, em_tolerance = 1.0e-3,
     ) where {T}
@@ -193,8 +191,7 @@ end
 # σ_ν/σ_t are common to all rows of one scan, so getting them wrong cannot move
 # the fit. What they fix is the meaning of `z = resid·√w`: with a true inverse
 # variance, z is in units of σ and `loss_scale` is the same dimensionless number
-# for both observables, matching EHT-HOPS's `f_scale = 8` on
-# `(data − model)/err`.
+# for both observables.
 
 # RMS spread of a coordinate about its mean — the CRB lever arm. For channels
 # uniformly filling a band of width B this is B/√12, HOPS's `√12` factor; taking
