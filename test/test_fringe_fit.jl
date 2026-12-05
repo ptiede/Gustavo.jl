@@ -569,6 +569,14 @@ end
     @test maximum(abs, rel(sol) .- truth) < 3.0e-11
     @test sol.info.mixture.delay.different_feed.outlier_fraction ≈ 12 / 48 atol = 0.02
     @test sol.info.em_iterations.delay < mixture.max_em_iterations
+
+    # Only unexplained detections at or below `pfa_max` are reported.
+    unexplained(accepted) = Dict(
+        :delay => (; converged = true, outliers = [(; type = :delay, sta_a = 1, feed_a = 1, sta_b = 2, feed_b = 2, scan = 1, residual = 7.0e-9, probability = 0.9, accepted)]),
+    )
+    geom = (; antennas = ["A1", "A2"])
+    @test_logs (:warn, r"A1 feed 1, different-feed detections: 1 of \d+ unexplained") Gustavo._warn_em(unexplained(true), geom, leaky, mixture.pfa_max)
+    @test_logs Gustavo._warn_em(unexplained(false), geom, leaky, mixture.pfa_max)
 end
 
 @testset "a station whose detections are all unexplained is unflagged and uncorrected" begin

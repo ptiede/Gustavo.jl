@@ -262,7 +262,7 @@ function StatsAPI.fit(c::FringeClosure, dets::AbstractVector; exec::ExecutionCon
     info = (; nscan = length(by_scan), ncomp = sum(r.ncomp for r in results), Fring.flag_table(flags)...)
     em = mapreduce(r -> r.fits, merge, results)
     if !isempty(em)
-        _warn_em(em, geom, dets)
+        _warn_em(em, geom, dets, c.closure.pfa_max)
         info = (; info..., _em_info(em, geom)...)
     end
     return CalibrationSolution(model, layout, geom, θ, info; name = :fringe, spec = sprint(show, c; context = :limit => true))
@@ -303,35 +303,38 @@ function _em_info(em, geom)
     return out
 end
 
-# Warn of an EM that ran out of iterations, and of the detections each
-# (station, feed) has that the station values more likely do not explain, with
-# their median offset from the solution as that station sees it.
-function _warn_em(em, geom, dets)
+# Warn of an EM that ran out of iterations, and of the accepted detections
+# (`pfa ≤ pfa_max`) each (station, feed) has that the station values more likely
+# do not explain, with their median offset from the solution as that station
+# sees it.
+function _warn_em(em, geom, dets, pfa_max)
     all(fit -> fit.converged, values(em)) || @warn "FringeClosure: the closure's EM did not converge; raise " *
         "`Stationization(; max_em_iterations)`"
     for (kind, fit) in em
-        isempty(fit.outliers) && continue
+        outliers = filter(r -> r.accepted, fit.outliers)
+        isempty(outliers) && continue
         unit, scale = kind === :delay ? ("ns", 1.0e9) : kind === :rate ? ("mHz", 1.0e3) : ("deg", 180 / π)
         offsets = Dict{Tuple{String, Int, Bool}, Vector{Float64}}()
-        for r in fit.outliers, (st, f, sign) in ((r.sta_a, r.feed_a, 1), (r.sta_b, r.feed_b, -1))
+        for r in outliers, (st, f, sign) in ((r.sta_a, r.feed_a, 1), (r.sta_b, r.feed_b, -1))
             push!(get!(offsets, (geom.antennas[st], f, r.feed_a == r.feed_b), Float64[]), sign * scale * r.residual)
         end
-        totals = _detection_counts(dets)
+        totals = _detection_counts(dets, pfa_max)
         lines = [
             "$name feed $f, $(same ? "same" : "different")-feed detections: $(length(v)) of " *
                 "$(get(totals, (name, f, same), 0)) unexplained, median offset $(round(median(v); sigdigits = 3)) $unit"
                 for ((name, f, same), v) in sort!(collect(offsets); by = p -> -length(last(p)))
         ]
-        @warn "FringeClosure: detections the $kind solution does not explain:\n" * join(lines, "\n")
+        @warn "FringeClosure: accepted detections the $kind solution does not explain:\n" * join(lines, "\n")
     end
     return nothing
 end
 
-# Each (station, feed, same-feed?) triple's count of measured detections.
-function _detection_counts(dets)
+# Each (station, feed, same-feed?) triple's count of accepted detections.
+function _detection_counts(dets, pfa_max)
     counts = Dict{Tuple{String, Int, Bool}, Int}()
     for d in dets, p in lookup(d, AntennaPair), f in lookup(d, FeedPair)
-        d.valid[AntennaPair(At(p)), FeedPair(At(f))] || continue
+        cell = (AntennaPair(At(p)), FeedPair(At(f)))
+        d.valid[cell...] && d.pfa[cell...] <= pfa_max || continue
         for (name, fd) in ((p[1], f[1]), (p[2], f[2]))
             key = (name, fd, f[1] == f[2])
             counts[key] = get(counts, key, 0) + 1

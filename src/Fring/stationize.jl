@@ -77,7 +77,8 @@ turn for a phase. The class `c` is the row's observable and whether the
 detection relates the same feed index on its two stations or different ones. `s_c` and `π_c` are estimated by EM along with the station
 values, which a detection then weights by its probability of being explained,
 starting from the [`SoftL1`](@ref) solution; no detection leaves the system.
-A detection more likely unexplained than not is reported.
+An accepted detection (`pfa ≤ pfa_max`) more likely unexplained than not is
+reported.
 """
 struct OutlierMixture <: AbstractRobustLoss end
 
@@ -1047,7 +1048,7 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
     resid = final.val .- As * x
     γ = last.γ
     outliers = [
-        (; type = final.type[r], sta_a = final.sta_a[r], feed_a = final.feed_a[r], sta_b = final.sta_b[r], feed_b = final.feed_b[r], scan = final.scan[r], residual = resid[r], probability = γ[r])
+        (; type = final.type[r], sta_a = final.sta_a[r], feed_a = final.feed_a[r], sta_b = final.sta_b[r], feed_b = final.feed_b[r], scan = final.scan[r], residual = resid[r], probability = γ[r], accepted = rows.accept[r])
             for r in eachindex(γ) if γ[r] > 1 / 2
     ]
     return (;
