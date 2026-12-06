@@ -1,11 +1,16 @@
 """
     apriori_calibrate!(ms::XRadio.MeasurementSet; tsys = ScanMean(), min_elevation = 0.0,
                        tsys_placeholders = (999.0,), quantization_efficiency = nothing) -> ms
+    apriori_calibrate!(ms::XRadio.MeasurementSet, antab::Antab; ifs = nothing, kw...) -> ms
 
-Put the visibilities of `ms` in janskys, in place, from the system
-temperatures and gain curves the Measurement Set records
-(`XRadio.system_temperatures`, `XRadio.gaincurves`), whether they came from
-FITS-IDI (`XRadio.fitsidi2msv4`) or ANTAB (`XRadio.read_antab!`).
+Put the visibilities of `ms` in janskys, in place, from system temperatures
+and gain curves: those the Measurement Set records (`XRadio.system_temperatures`,
+`XRadio.gaincurves`), as `XRadio.fitsidi2msv4` writes them, or those an ANTAB
+file gives (see [`read_antab`](@ref)). With `antab`, the temperatures and curves
+are `XRadio.system_temperatures(ms, antab; ifs)` and
+`XRadio.gaincurves(ms, antab)`, which take every row of the file for the
+antennas of `ms`, so [`LinearInTime`](@ref) interpolates across a Measurement
+Set that holds no row of its own.
 
 Each receptor's system equivalent flux density is `T_sys / (DPFU · g)`, with
 `g` its gain curve at the source's elevation and `DPFU` the curve's
@@ -31,42 +36,65 @@ one number for all of them, or a `Dict` naming no other antenna.
 the visibilities' times: [`ScanMean`](@ref), [`LinearInTime`](@ref) or
 [`NearestInTime`](@ref). A system temperature that is not positive or equals
 one of `tsys_placeholders` (values written for "not measured") counts as
-unmeasured before it is placed; the store keeps it. Elevations come from the
-antenna positions, the field phase center and the time; a source below
-`min_elevation` (radians) has no usable gain.
+unmeasured before it is placed, and is left unchanged where it is stored.
+Elevations come from the antenna positions, the field phase center and the
+time; a source below `min_elevation` (radians) has no usable gain.
 
 A sample whose antennas lack a usable system temperature, gain curve or
 elevation is flagged and keeps its visibility and weight. Autocorrelations are
-flagged. The visibility `units` become `Jy`; a Measurement Set whose
+flagged. The visibility `units` become `Jy`. A Measurement Set whose
 visibilities are already in janskys is an error, as is one that records no
-system temperatures or no gain curves.
+system temperatures or no gain curves, or, with `antab`, one none of whose
+antennas the file gives a system temperature or a gain curve for.
 """
-function apriori_calibrate!(
-        ms::XRadio.MeasurementSet; tsys = ScanMean(), min_elevation::Real = 0.0,
-        tsys_placeholders = (999.0,), quantization_efficiency = nothing,
-    )
-    vis = ms[:visibility]
-    units = get(metadata(vis), :units, nothing)
-    units == "Jy" && throw(
-        ArgumentError(
-            "the visibilities of spectral window `$(XRadio.spectralwindow(ms))` are already in Jy"
-        )
-    )
+function apriori_calibrate!(ms::XRadio.MeasurementSet; kw...)
+    _check_uncalibrated(ms)
+    window = XRadio.spectralwindow(ms)
     T = XRadio.system_temperatures(ms)
     isempty(T) && throw(
         ArgumentError(
-            "spectral window `$(XRadio.spectralwindow(ms))` records no system temperatures; " *
-                "`XRadio.read_antab!` reads them from an ANTAB file"
+            "spectral window `$window` records no system temperatures; " *
+                "`apriori_calibrate!(ms, read_antab(path))` takes them from an ANTAB file"
         )
     )
     curves = XRadio.gaincurves(ms)
     isempty(curves[:curve]) && throw(
         ArgumentError(
-            "spectral window `$(XRadio.spectralwindow(ms))` records no gain curves; " *
-                "`XRadio.read_antab!` reads them from an ANTAB file"
+            "spectral window `$window` records no gain curves; " *
+                "`apriori_calibrate!(ms, read_antab(path))` takes them from an ANTAB file"
         )
     )
+    return _apriori_calibrate!(ms, T, curves; kw...)
+end
 
+function apriori_calibrate!(ms::XRadio.MeasurementSet, antab::Antab; ifs = nothing, kw...)
+    _check_uncalibrated(ms)
+    window = XRadio.spectralwindow(ms)
+    T = XRadio.system_temperatures(ms, antab; ifs)
+    all(isnan, T) && throw(
+        ArgumentError("$(antab.path) gives no system temperature for an antenna of spectral window `$window`")
+    )
+    curves = XRadio.gaincurves(ms, antab)
+    all(isnan, curves[:sensitivity]) && throw(
+        ArgumentError("$(antab.path) gives no gain curve for an antenna of spectral window `$window`")
+    )
+    return _apriori_calibrate!(ms, T, curves; kw...)
+end
+
+function _check_uncalibrated(ms)
+    get(metadata(ms[:visibility]), :units, nothing) == "Jy" && throw(
+        ArgumentError(
+            "the visibilities of spectral window `$(XRadio.spectralwindow(ms))` are already in Jy"
+        )
+    )
+    return nothing
+end
+
+function _apriori_calibrate!(
+        ms, T, curves; tsys = ScanMean(), min_elevation::Real = 0.0,
+        tsys_placeholders = (999.0,), quantization_efficiency = nothing,
+    )
+    vis = ms[:visibility]
     names = collect(lookup(XRadio.polarization_types(ms), XRadio.AntennaName))
     η = _quantization_efficiencies(ms, names, quantization_efficiency)
     plausible(v) = isfinite(v) && v > 0 && !(v in tsys_placeholders)
