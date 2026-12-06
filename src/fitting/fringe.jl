@@ -12,7 +12,8 @@ gated: [`FringeClosure`](@ref)'s `pfa_max` decides which are real fringes.
 
 Each stack's metadata records the scan: `scan` (its name), `epoch` (its mean
 time), `geom` (its [`DataGeometry`](@ref)), `search`, `ncells` (the trial count
-of the recorded `pfa`), `freq_mean`, and `freq_rms` and `time_rms` (the RMS
+of the recorded `pfa`, over the scan's whole family of searches),
+`search_cells` (the trial count of one cell's own search), `freq_mean`, and `freq_rms` and `time_rms` (the RMS
 spreads of its channels and times, which set the uncertainty of a delay and a
 rate), and `windows`: `nothing`, or with `search.readout = PerSpectralWindow()`
 the stack's per-window layers (see [`Fring.search_scan`](@ref)) and, per
@@ -50,6 +51,7 @@ function _search_one_scan(search::Fring.FringeSearch, group::XRadio.ProcessingSe
     scan = only(geom.scan_names)
     meta = (;
         scan, epoch, geom, search, ncells = Fring._family_cells(gc, search),
+        search_cells = Fring._search_cells(gc.freqs, gc.times, search),
         freq_mean = sum(gc.freqs) / length(gc.freqs),
         freq_rms = Fring._rms_spread(gc.freqs), time_rms = Fring._rms_spread(gc.times),
         windows = _window_meta(Fring._readout_windows(search.readout, gc, geom)),
@@ -60,7 +62,7 @@ function _search_one_scan(search::Fring.FringeSearch, group::XRadio.ProcessingSe
     end
     predicted = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
     res = Fring.steer_scan(gc, geom, search, predicted; executor, t0 = epoch)
-    return DimensionalData.rebuild(res; metadata = merge(meta, (; ncells = search.steer_cells)))
+    return DimensionalData.rebuild(res; metadata = merge(meta, (; ncells = search.steer_cells, search_cells = search.steer_cells)))
 end
 
 _window_meta(::Nothing) = nothing
@@ -181,7 +183,12 @@ The solution's info holds `ncomp`, the number of free directions the accepted
 delay detections leave (one per fringe group, plus one per offset between
 feeds that no detection relates), and the `(station, feed, scan)` triples no accepted detection constrains
 (`flagged_ant`, `flagged_feed`, `flagged_scan`), which [`calibrate!`](@ref)
-flags.
+flags. Under [`OutlierMixture`](@ref) it holds `mixture`, each observable's
+fitted floors and fractions, and with `peak_height` also `faults`, a table
+(named tuple of columns) of the rows more likely faults than not: `scan`,
+`type`, `antenna_a`, `feed_a`, `antenna_b`, `feed_b`, `residual`, the fault
+`probability`, the `noise` and `explained` probabilities, `snr` and
+`accepted`.
 """
 Base.@kwdef struct FringeClosure{M <: GainModel, C <: Fring.Stationization, G <: AbstractGauge}
     model::M = Fring.default_fringe_model()
@@ -262,8 +269,10 @@ function StatsAPI.fit(c::FringeClosure, dets::AbstractVector; exec::ExecutionCon
     info = (; nscan = length(by_scan), ncomp = sum(r.ncomp for r in results), Fring.flag_table(flags)...)
     em = mapreduce(r -> r.fits, merge, results)
     if !isempty(em)
-        _warn_em(em, geom, dets)
+        _warn_em(em, geom, dets, c.closure.pfa_max, c.closure.loss)
         info = (; info..., _em_info(em, geom)...)
+        _peak_height(c.closure.loss) &&
+            (info = (; info..., faults = _fault_table(em, geom.antennas, k -> geom.scan_names[scan_of(k)])))
     end
     return CalibrationSolution(model, layout, geom, θ, info; name = :fringe, spec = sprint(show, c; context = :limit => true))
 end
@@ -272,7 +281,7 @@ end
 # per component whose prior gives hyperparameters as densities, its resolved
 # priors over `(AntennaName, FeedNode)`; and per kind under `OutlierMixture`,
 # the floor and outlier fraction of the same-feed and different-feed
-# detections.
+# detections, and with `peak_height` their noise and fault fractions.
 function _em_info(em, geom)
     priors = Dict{Symbol, Any}()
     mixture = Dict{Symbol, Any}()
@@ -281,8 +290,7 @@ function _em_info(em, geom)
         iterations[kind] = fit.iterations
         isnothing(fit.mixture) || (
             mixture[kind] = (;
-                same_feed = (; floor = fit.mixture.floor[1], outlier_fraction = fit.mixture.outlier_fraction[1]),
-                different_feed = (; floor = fit.mixture.floor[2], outlier_fraction = fit.mixture.outlier_fraction[2]),
+                same_feed = map(first, fit.mixture), different_feed = map(last, fit.mixture),
             )
         )
         for path in unique(ch.path for ch in fit.chains)
@@ -303,35 +311,66 @@ function _em_info(em, geom)
     return out
 end
 
-# Warn of an EM that ran out of iterations, and of the detections each
-# (station, feed) has that the station values more likely do not explain, with
-# their median offset from the solution as that station sees it.
-function _warn_em(em, geom, dets)
+# Warn of an EM that ran out of iterations, and of the accepted detections
+# (`pfa ≤ pfa_max`) each (station, feed) has that the station values more likely
+# do not explain, with their median offset from the solution as that station
+# sees it; under a peak-height `loss`, of every detection more likely a fault
+# than not.
+function _warn_em(em, geom, dets, pfa_max, loss = Fring.OutlierMixture())
     all(fit -> fit.converged, values(em)) || @warn "FringeClosure: the closure's EM did not converge; raise " *
         "`Stationization(; max_em_iterations)`"
+    peak = _peak_height(loss)
     for (kind, fit) in em
-        isempty(fit.outliers) && continue
+        outliers = peak ? fit.outliers : filter(r -> r.accepted, fit.outliers)
+        isempty(outliers) && continue
         unit, scale = kind === :delay ? ("ns", 1.0e9) : kind === :rate ? ("mHz", 1.0e3) : ("deg", 180 / π)
         offsets = Dict{Tuple{String, Int, Bool}, Vector{Float64}}()
-        for r in fit.outliers, (st, f, sign) in ((r.sta_a, r.feed_a, 1), (r.sta_b, r.feed_b, -1))
+        for r in outliers, (st, f, sign) in ((r.sta_a, r.feed_a, 1), (r.sta_b, r.feed_b, -1))
             push!(get!(offsets, (geom.antennas[st], f, r.feed_a == r.feed_b), Float64[]), sign * scale * r.residual)
         end
-        totals = _detection_counts(dets)
+        totals = _detection_counts(dets, peak ? Inf : pfa_max)
         lines = [
             "$name feed $f, $(same ? "same" : "different")-feed detections: $(length(v)) of " *
-                "$(get(totals, (name, f, same), 0)) unexplained, median offset $(round(median(v); sigdigits = 3)) $unit"
+                "$(get(totals, (name, f, same), 0)) $(peak ? "faults" : "unexplained"), median offset $(round(median(v); sigdigits = 3)) $unit"
                 for ((name, f, same), v) in sort!(collect(offsets); by = p -> -length(last(p)))
         ]
-        @warn "FringeClosure: detections the $kind solution does not explain:\n" * join(lines, "\n")
+        @warn (
+            peak ? "FringeClosure: detections the $kind solution finds faulty:\n" :
+                "FringeClosure: accepted detections the $kind solution does not explain:\n"
+        ) * join(lines, "\n")
     end
     return nothing
 end
 
-# Each (station, feed, same-feed?) triple's count of measured detections.
-function _detection_counts(dets)
+_peak_height(loss) = loss isa Fring.OutlierMixture && loss.peak_height
+
+# The fault rows of a peak-height mixture's EM fits `em`, as a table of
+# columns, ordered by row type, scan and baseline: each row's scan, type,
+# stations and feeds, residual (the observable's units: s, Hz or rad), fault
+# `probability`, `noise` and `explained` probabilities, peak `snr` and whether
+# its detection is accepted. `scan_name` names a row's stack.
+function _fault_table(em, antennas, scan_name)
+    rank = Dict(t => k for (k, t) in pairs(Fring._ROW_TYPES))
+    rows = sort!(
+        [r for fit in values(em) for r in fit.outliers];
+        by = r -> (rank[r.type], r.scan, r.sta_a, r.sta_b, r.feed_a, r.feed_b),
+    )
+    return (;
+        scan = String[scan_name(r.scan) for r in rows], type = Symbol[r.type for r in rows],
+        antenna_a = String[antennas[r.sta_a] for r in rows], feed_a = Int[r.feed_a for r in rows],
+        antenna_b = String[antennas[r.sta_b] for r in rows], feed_b = Int[r.feed_b for r in rows],
+        residual = Float64[r.residual for r in rows], probability = Float64[r.probability for r in rows],
+        noise = Float64[r.noise for r in rows], explained = Float64[r.explained for r in rows],
+        snr = Float64[r.snr for r in rows], accepted = Bool[r.accepted for r in rows],
+    )
+end
+
+# Each (station, feed, same-feed?) triple's count of detections at or below `pfa_max`.
+function _detection_counts(dets, pfa_max)
     counts = Dict{Tuple{String, Int, Bool}, Int}()
     for d in dets, p in lookup(d, AntennaPair), f in lookup(d, FeedPair)
-        d.valid[AntennaPair(At(p)), FeedPair(At(f))] || continue
+        cell = (AntennaPair(At(p)), FeedPair(At(f)))
+        d.valid[cell...] && d.pfa[cell...] <= pfa_max || continue
         for (name, fd) in ((p[1], f[1]), (p[2], f[2]))
             key = (name, fd, f[1] == f[2])
             counts[key] = get(counts, key, 0) + 1
@@ -353,8 +392,9 @@ _vetted_model(c::FringeClosure, geom::DataGeometry) = _vet_model(
 # A scan's detections as the station solve reads them: placed at the closure
 # geometry's time index of the scan's first epoch, with the lever arms that set
 # the delay and rate uncertainties, the searched channels as positions in the
-# closure geometry, and the frequency and epoch the phases are referenced to;
-# likewise each read-out window's channels.
+# closure geometry, the frequency and epoch the phases are referenced to, and
+# the trial count of one cell's search; likewise each read-out window's
+# channels.
 function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
     meta = metadata(d)
     (has_rate && length(meta.geom.times) < 2) && throw(
@@ -372,6 +412,7 @@ function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
     return Fring._with_ti(
         d, ti; meta.freq_mean, meta.freq_rms, meta.time_rms, meta.search.delay_window, meta.search.rate_window,
         channels, f0 = meta.geom.f0, meta.epoch, windows,
+        search_cells = get(meta, :search_cells, nothing),
     )
 end
 

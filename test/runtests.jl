@@ -27,6 +27,7 @@ include("test_uvfits.jl")
 include("test_uvfits_write.jl")
 include("test_ms_geometry.jl")
 include("test_autocorrelations.jl")
+include("test_antab.jl")
 include("test_apriori.jl")
 
 # FLAG and WEIGHT as independent layers.

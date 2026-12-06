@@ -32,7 +32,7 @@ using FITSFiles
 
 fitsidi2msv4("track.idifits", "track.ps.zarr")  # FITS-IDI to an MSv4 Zarr store
 ps = open(ProcessingSet, "track.ps.zarr")       # lazy: no visibilities read
-read_antab!(ps, "track.antab")                  # Tsys and gain curves, when the file has none
+antab = read_antab("track.antab")               # Tsys and gain curves, for apriori_calibrate!
 
 ps = load_uvfits("track.uvfits")                # AIPS UVFITS, read into memory
 write_uvfits("out.uvfits", ps)                  # one source, frequency setup and subarray
@@ -142,7 +142,8 @@ place and returns it. The built-in ones are
 [`weight_scales`](@ref)),
 [`apriori_calibrate!`](@ref Gustavo.apriori_calibrate!), which puts the
 visibilities in janskys from the system temperatures and gain curves the
-Measurement Set records (XRadio's `read_antab!` adds them from an ANTAB file)
+Measurement Set records, or those of an ANTAB file
+(`apriori_calibrate!(ms, read_antab(path))`, see [`read_antab`](@ref)),
 and corrects the correlator's quantization loss from each antenna's
 `digitizer_levels` or a `quantization_efficiency` keyword, and [`calibrate!`](@ref), which divides a solution's gains out of the data. Each
 applies to one Measurement Set; a `ProcessingSet` is corrected member by

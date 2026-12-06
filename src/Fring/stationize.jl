@@ -68,18 +68,43 @@ the cost of a loss that is no longer convex in the residual.
 struct Cauchy <: AbstractRobustLoss end
 
 """
-    OutlierMixture()
+    OutlierMixture(; peak_height = false, snr_max = nothing)
 
 Each detection is either explained by the station values, with its noise
 model's variance plus a floor `s_c²`, or not, at probability `π_c`, with a
 value spread evenly over the delay or rate window its search covered, or the
 turn for a phase. The class `c` is the row's observable and whether the
-detection relates the same feed index on its two stations or different ones. `s_c` and `π_c` are estimated by EM along with the station
-values, which a detection then weights by its probability of being explained,
-starting from the [`SoftL1`](@ref) solution; no detection leaves the system.
-A detection more likely unexplained than not is reported.
+detection relates the same feed index on its two stations or different ones.
+`s_c` and `π_c` are estimated by EM along with the station values, starting
+from the [`SoftL1`](@ref) solution; no detection leaves the system. The floor
+enters only the probability of being explained: the station values weight a
+detection by that probability over its noise variance, so explained detections
+keep their relative weights as under [`LeastSquares`](@ref).
+An accepted detection (`pfa ≤ pfa_max`) more likely unexplained than not is
+reported.
+
+With `peak_height = true`, a row's likelihood also reads its detection's peak
+SNR `s` and the number `N` of independent cells its own search covered (the
+stack's `search_cells`), and an unexplained row is either noise or a fault:
+
+    (1 − π_n)·p₁(s)·[(1 − π_b)·N(y; aᵀx, σ² + s_c²) + π_b/W] + π_n·p₀(s)/W
+
+with `W` the width of its search window. `p₀(s) = N s e^{−s²/2} (1 − e^{−s²/2})^{N−1}`
+is the density of the largest of `N` noise cells, whose upper tail is
+`fringe_pfa(s, N)`: the false-alarm probability of the one search, not the
+family-wise `pfa` that `pfa_max` gates. `p₁(s) = ∫ Rice(s; ρ, 1) p(ρ) dρ`, with `p(ρ)`
+log-uniform on `[1, snr_max]`, is that of a peak with signal. `snr_max`
+defaults to the largest detection SNR in the system. `π_n` and `π_b` are
+estimated per class. The EM takes every row at its noise variance, `σ²`
+unscaled by `weak_sys_scale` for detections above `pfa_max`, which still join
+no fringe group. A row is explained when its probability of being explained
+exceeds ½; one more likely a fault than not is reported and listed in the
+solution's `info.faults`, and noise rows are not.
 """
-struct OutlierMixture <: AbstractRobustLoss end
+Base.@kwdef struct OutlierMixture{S <: Union{Nothing, Real}} <: AbstractRobustLoss
+    peak_height::Bool = false
+    snr_max::S = nothing
+end
 
 # ρ′(u): the IRLS weight multiplier at normalized squared residual `u ≥ 0`.
 robust_weight(::LeastSquares, u::Real) = one(u)
@@ -130,7 +155,7 @@ CRB σ of a scan's rows gives them equal weight, and the robust loss can then
 no longer tell which side of an inconsistent closure is wrong: it splits the
 misfit among the closure's rows instead of leaving it on the weakest.
 `weak_sys_scale` multiplies the total σ of an above-threshold row, floor
-included.
+included, except in the EM of an `OutlierMixture(; peak_height = true)`.
 
 A model whose priors along time give hyperparameters as densities, or the
 [`OutlierMixture`](@ref) loss, makes the solve an EM over those parameters,
@@ -426,8 +451,9 @@ end
 # phases are referenced to and the searched `channels`, as positions in the
 # solve geometry. `windows` is `nothing`, or the per-window readout's windows,
 # each with `channels` in the solve geometry, `f0` and `freq_rms`.
-_scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window = nothing, rate_window = nothing; channels = nothing, f0 = nothing, epoch = nothing, windows = nothing) =
-    (; ti = Int(ti), freq_mean, freq_rms, time_rms, delay_window, rate_window, channels, f0, epoch, windows)
+# `search_cells` is the trial count of one cell's search.
+_scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window = nothing, rate_window = nothing; channels = nothing, f0 = nothing, epoch = nothing, windows = nothing, search_cells = nothing) =
+    (; ti = Int(ti), freq_mean, freq_rms, time_rms, delay_window, rate_window, channels, f0, epoch, windows, search_cells)
 
 # Attach a representative global time index to an existing detection stack (the
 # search's own `search_scan` return, which carries no `:ti` — the caller knows
@@ -436,7 +462,8 @@ _with_ti(
     stack::AbstractDimStack, ti::Integer; freq_mean::Union{Nothing, Real} = nothing,
     freq_rms::Union{Nothing, Real} = nothing, time_rms::Union{Nothing, Real} = nothing,
     delay_window = nothing, rate_window = nothing, channels = nothing, f0 = nothing, epoch = nothing, windows = nothing,
-) = DimensionalData.rebuild(stack; metadata = _scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window, rate_window; channels, f0, epoch, windows))
+    search_cells = nothing,
+) = DimensionalData.rebuild(stack; metadata = _scan_meta(ti, freq_mean, freq_rms, time_rms, delay_window, rate_window; channels, f0, epoch, windows, search_cells))
 
 _scan_pairs(sc::AbstractDimStack) = collect(DimensionalData.lookup(sc, AntennaPair))
 _scan_feeds(sc::AbstractDimStack) = collect(DimensionalData.lookup(sc, FeedPair))
@@ -593,6 +620,10 @@ function _solve_joint!(
     # Per row: whether its detection is real (`pfa <= pfa_max`). Only these
     # connect stations into a fringe group; the rest constrain and no more.
     raccept = Bool[]
+    # Per row: its detection's peak SNR and the trial count of its search, and
+    # its weight unscaled by `weak_sys_scale`.
+    rsnr = T[]; rcells = T[]; rw_unit = T[]
+    peak = opts.loss isa OutlierMixture && opts.loss.peak_height
     # Per phase row read out per window: the delay part of the joint
     # detection's prediction, which its turns start from; NaN for other rows.
     rjoint = T[]
@@ -610,6 +641,7 @@ function _solve_joint!(
             rate = :rate in types ? T(_rate_floor(opts.systematic_delay_rate, meta.freq_mean)) : zero(T),
         )
         joint_layers = _joint_layers(sc)
+        cells = peak ? T(_trial_count(meta)) : T(NaN)
         for o in obs
             # A plan's segment only where one of the observation's rows moves it.
             moved = [any(t -> _row_moves(t, kinds[j]), o.types) for j in eachindex(plans)]
@@ -649,7 +681,10 @@ function _solve_joint!(
                     push!(rowA, nsA); push!(rowB, nsB); push!(coefA, cA); push!(coefB, cB)
                     push!(rextra, t === :phase ? sourcenode(ti, a, b, fa, fb, sidx) : 0)
                     push!(rval, val); push!(rjoint, joint)
-                    push!(rw, _row_weight(_sigma_stat(t, snr, σν, σt), floor[t], accept ? one(T) : T(opts.weak_sys_scale)))
+                    σ = _sigma_stat(t, snr, σν, σt)
+                    push!(rw, _row_weight(σ, floor[t], accept ? one(T) : T(opts.weak_sys_scale)))
+                    push!(rw_unit, _row_weight(σ, floor[t]))
+                    push!(rsnr, det.snr); push!(rcells, cells)
                     push!(raccept, accept); push!(rscan, sidx); push!(rtype, t)
                     push!(rsta_a, a); push!(rsta_b, b); push!(rfeed_a, fa); push!(rfeed_b, fb)
                 end
@@ -731,7 +766,7 @@ function _solve_joint!(
     explained = every
     if opts.loss isa OutlierMixture || any(ch -> _hyper_count(ch.spec) > 0, chains)
         width = [_search_width(scans[rscan[i]], rtype[i]) for i in eachindex(rscan, rtype)]
-        em = _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts)
+        em = _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts; peaks = (; snr = rsnr, cells = rcells, weight = rw_unit))
         x, resid, explained = em.x, em.resid, em.explained
         # A detection the mixture leaves unexplained still measures its
         # stations, but sets no value.
@@ -839,8 +874,7 @@ function _type_fits(em, types, chains, kind_of)
         idx = [i for (i, ch) in pairs(chains) if kind_of[ch.plan.path] === t]
         out[t] = (;
             priors = em.priors[idx], chains = [(; ch.plan.path, ch.antenna, ch.node) for ch in chains[idx]],
-            mixture = isnothing(em.mixture) ? nothing :
-                (; floor = em.mixture.floor[(2k - 1):(2k)], outlier_fraction = em.mixture.outlier_fraction[(2k - 1):(2k)]),
+            mixture = isnothing(em.mixture) ? nothing : map(v -> v[(2k - 1):(2k)], em.mixture),
             outliers = [r for r in em.outliers if r.type === t], em.converged, em.iterations,
         )
     end
@@ -938,7 +972,7 @@ _row_classes(rows) = [
 ]
 
 """
-    _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts)
+    _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts; peaks)
 
 EM over the station values `x` and the parameters of its noise and prior
 models, from the weights `w` of the starting solve. Under
@@ -946,8 +980,9 @@ models, from the weights `w` of the starting solve. Under
 noise variance `σ² = 1/rw` and its class's floor `s_c²`. Each cycle's E-step
 gives each row's probability `γ` of being unexplained, from its residual `e`
 against `x`: `π_c/W` (`W` its search's `width`) against `(1 − π_c)·N(e; 0, f)`;
-then the Gaussian posterior of `x`, `x̂` and `Σ`, with each row weighted by
-`(1 − γ)/f`. The M-step sets `π_c` to the mean `γ` of its class and `s_c²` to
+then the station values `x̂` and their covariance `Σ`, with each row weighted
+by `(1 − γ)/σ²`, so the floor sets which rows are explained and not how much
+an explained row counts. The M-step sets `π_c` to the mean `γ` of its class and `s_c²` to
 the mean over the class, weighted by `1 − γ`, of the floor's posterior second
 moment, `s²(f − s²)/f + (s²/f)²(e² + v)` with `e` against `x̂` and `v` the
 variance of the row's fitted value (Henderson's variance-component step); and
@@ -955,17 +990,29 @@ each chain whose prior gives hyperparameters as densities to the maximum of its
 expected log prior plus hyperprior (`_m_step`). A row more likely unexplained
 than not no longer joins stations into a fringe group, as a detection above
 `pfa_max` does not; other losses keep reweighting as their IRLS does.
+
+With `peak_height`, `peaks` holds each row's peak `snr`, trial count `cells`
+and unscaled noise `weight`, `σ² = 1/weight`. The E-step splits `γ` into a
+noise responsibility, `∝ π_n p₀(s)/W`, and a fault responsibility,
+`∝ (1 − π_n) p₁(s) π_b/W`, against the explained one,
+`∝ (1 − π_n) p₁(s) (1 − π_b) N(e; 0, f)`; the M-step sets `π_n` to the class's
+mean noise responsibility and `π_b` to its fault responsibility's share of
+the signal ones, and `π_c` reports `π_n + (1 − π_n) π_b`.
 """
-function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::Stationization{T}) where {T}
+function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::Stationization{T}; peaks = nothing) where {T}
     mixture = opts.loss isa OutlierMixture
+    peak = mixture && opts.loss.peak_height
     loss = mixture ? SoftL1() : opts.loss
     nnodes = size(As, 2)
     class = _row_classes(rows)
     nclass = 2 * length(_ROW_TYPES)
-    σ2 = inv.(rw)
+    σ2 = inv.(peak ? peaks.weight : rw)
     present = [any(==(c), class) for c in 1:nclass]
     s2 = [present[c] ? median(σ2[class .== c]) : zero(T) for c in 1:nclass]
     frac = [present[c] ? T(0.05) : zero(T) for c in 1:nclass]
+    noise_frac = copy(frac)
+    fault_frac = copy(frac)
+    density = peak ? _peak_log_densities(peaks.snr, peaks.cells, opts.loss.snr_max) : nothing
     estimated = [i for i in eachindex(chains) if _hyper_count(chains[i].spec) > 0]
     # The free directions are those of the rows the station values explain:
     # the others carry no information, so a station's value only they
@@ -983,9 +1030,28 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
         resid = rows.val .- As * x
         γ = zeros(T, length(rw))
         kept = ones(T, length(rw))
+        noise = zeros(T, length(rw))
+        fault = zeros(T, length(rw))
         f = σ2 .+ s2[class]
         wts = copy(w)
-        if mixture
+        if peak
+            for r in eachindex(resid, γ, kept, noise, fault)
+                c = class[r]
+                logW = log(T(width[r]))
+                signal = log1p(-noise_frac[c]) + density.signal[r]
+                ls = (
+                    signal + log1p(-fault_frac[c]) - (resid[r]^2 / f[r] + log(2T(π) * f[r])) / 2,
+                    signal + log(fault_frac[c]) - logW,
+                    log(noise_frac[c]) + density.noise[r] - logW,
+                )
+                m = maximum(ls)
+                p = map(l -> exp(l - m), ls)
+                total = sum(p)
+                kept[r], fault[r], noise[r] = p ./ total
+                γ[r] = (p[2] + p[3]) / total
+            end
+            wts .= kept ./ σ2
+        elseif mixture
             for r in eachindex(resid, γ, kept)
                 c = class[r]
                 inlier = log1p(-frac[c]) - (resid[r]^2 / f[r] + log(2T(π) * f[r])) / 2
@@ -993,7 +1059,7 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
                 γ[r] = inv(1 + exp(inlier - outlier))
                 kept[r] = inv(1 + exp(outlier - inlier))
             end
-            wts .= kept ./ f
+            wts .= kept ./ σ2
         elseif !(loss isa LeastSquares)
             _irls_weights!(wts, rw, loss, opts.loss_scale, resid)
         end
@@ -1020,10 +1086,22 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
             for c in 1:nclass
                 present[c] || continue
                 members = findall(==(c), class)
-                π1 = sum(γ[members]) / length(members)
                 s21 = second_moment(s2[c], members)
-                change = max(change, abs(π1 - frac[c]), abs(s21 - s2[c]) / median(f[members]))
-                frac[c], s2[c] = π1, s21
+                change = max(change, abs(s21 - s2[c]) / median(f[members]))
+                s2[c] = s21
+                if peak
+                    # A class with no signal rows leaves its fault fraction as it is.
+                    n1 = sum(noise[members]) / length(members)
+                    signal = sum(fault[members]) + sum(kept[members])
+                    b1 = iszero(signal) ? fault_frac[c] : sum(fault[members]) / signal
+                    change = max(change, abs(n1 - noise_frac[c]), abs(b1 - fault_frac[c]))
+                    noise_frac[c], fault_frac[c] = n1, b1
+                    frac[c] = n1 + (1 - n1) * b1
+                else
+                    π1 = sum(γ[members]) / length(members)
+                    change = max(change, abs(π1 - frac[c]))
+                    frac[c] = π1
+                end
             end
         end
         for i in estimated
@@ -1031,7 +1109,7 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
             priors[i], δ = _m_step(ch.spec, priors[i], [ch], [_state_moments(ch, x1, Σ)])
             change = max(change, δ)
         end
-        return x1, change, (; γ, explained, wts, rows = rs)
+        return x1, change, (; γ, kept, noise, fault, explained, wts, rows = rs)
     end
 
     x, change, last = cycle(x0)
@@ -1045,15 +1123,105 @@ function _closure_em!(rows, As, rw, w, free_for, chains, priors, width, opts::St
     final = merge(last.rows, (; prior))
     x = first(_pinned_solve(As, last.wts, final, free_for(last.explained).basic))
     resid = final.val .- As * x
-    γ = last.γ
-    outliers = [
-        (; type = final.type[r], sta_a = final.sta_a[r], feed_a = final.feed_a[r], sta_b = final.sta_b[r], feed_b = final.feed_b[r], scan = final.scan[r], residual = resid[r], probability = γ[r])
-            for r in eachindex(γ) if γ[r] > 1 / 2
-    ]
+    record(r, probability) = (;
+        type = final.type[r], sta_a = final.sta_a[r], feed_a = final.feed_a[r], sta_b = final.sta_b[r],
+        feed_b = final.feed_b[r], scan = final.scan[r], residual = resid[r], probability, accepted = rows.accept[r],
+    )
+    outliers = if peak
+        [
+            (; record(r, last.fault[r])..., noise = last.noise[r], explained = last.kept[r], snr = peaks.snr[r])
+                for r in eachindex(last.fault) if last.fault[r] > 1 / 2
+        ]
+    else
+        [record(r, last.γ[r]) for r in eachindex(last.γ) if last.γ[r] > 1 / 2]
+    end
     return (;
         x, resid, rows = final, last.explained, priors, converged, iterations, outliers,
-        mixture = mixture ? (; floor = sqrt.(s2), outlier_fraction = frac) : nothing,
+        mixture = !mixture ? nothing : peak ?
+            (; floor = sqrt.(s2), outlier_fraction = frac, noise_fraction = noise_frac, fault_fraction = fault_frac) :
+            (; floor = sqrt.(s2), outlier_fraction = frac),
     )
+end
+
+# ── Peak-height densities ────────────────────────────────────────────────────
+
+# The trial count of the search behind each of a stack's detections.
+function _trial_count(meta)
+    n = get(meta, :search_cells, nothing)
+    isnothing(n) && throw(
+        ArgumentError(
+            "`OutlierMixture(; peak_height = true)` needs the trial count of each detection's own " *
+                "search, but a detection stack's metadata records no `search_cells`; close the " *
+                "stacks `fit(::FringeSearch, ps)` returns",
+        ),
+    )
+    return n
+end
+
+# Each row's log p₀ and log p₁ at its peak SNR, with p₁'s prior on ρ running
+# to `snr_max`, or to the largest SNR when that is `nothing`.
+function _peak_log_densities(snr, cells, snr_max)
+    largest = maximum(snr)
+    ρmax = something(snr_max, largest)
+    ρmax >= largest || throw(
+        ArgumentError(
+            "`OutlierMixture(; snr_max = $snr_max)` is below the largest detection SNR in the system, $largest",
+        ),
+    )
+    signal = Dict{eltype(snr), Float64}()
+    return (;
+        noise = map(_log_noise_peak_density, snr, cells),
+        signal = [get!(() -> _log_signal_peak_density(s, ρmax), signal, s) for s in snr],
+    )
+end
+
+function _check_peak_snr(s)
+    (isfinite(s) && s > 0) || throw(ArgumentError("a detection's peak SNR must be positive and finite, got $s"))
+    return nothing
+end
+
+# log p₀(s): the density of the largest of `ncells` independent noise cells'
+# SNRs, each Rayleigh, whose upper tail is `fringe_pfa(s, ncells)`.
+function _log_noise_peak_density(s, ncells)
+    _check_peak_snr(s)
+    (isfinite(ncells) && ncells >= 1) ||
+        throw(ArgumentError("a noise peak's density needs a trial count of at least 1, got $ncells"))
+    x = float(s)^2 / 2
+    return log(ncells) + log(s) - x + (ncells - 1) * log(-expm1(-x))
+end
+
+# Gauss–Legendre nodes and weights on [−1, 1] (Golub–Welsch).
+function _gauss_legendre(n)
+    F = eigen(SymTridiagonal(zeros(n), [k / sqrt(4k^2 - 1) for k in 1:(n - 1)]))
+    return F.values, 2 .* F.vectors[1, :] .^ 2
+end
+
+const _GAUSS_LEGENDRE = _gauss_legendre(8)
+
+# log p₁(s): the density of a peak's SNR `s` given signal of SNR ρ,
+# Rice(s; ρ, 1), averaged over ρ log-uniform on [1, ρmax]. The Rice density
+# is negligible for |ρ − s| > 12, so the integral runs over the rest of
+# [1, ρmax], in pieces at most 1 wide.
+function _log_signal_peak_density(s, ρmax)
+    _check_peak_snr(s)
+    (isfinite(ρmax) && ρmax > 1) ||
+        throw(ArgumentError("a signal peak's SNR prior needs an upper bound above 1, got $ρmax"))
+    lo, hi = max(1.0, s - 12), min(float(ρmax), s + 12)
+    lo < hi || return -Inf
+    nodes, weights = _GAUSS_LEGENDRE
+    npiece = ceil(Int, hi - lo)
+    h = (hi - lo) / npiece
+    m, acc = -Inf, 0.0
+    for k in 0:(npiece - 1), j in eachindex(nodes, weights)
+        ρ = lo + h * (k + (nodes[j] + 1) / 2)
+        t = log(weights[j] * h / 2) + logpdf(Rician(ρ, 1.0), s) - log(ρ)
+        if t > m
+            acc, m = acc * exp(m - t) + 1, t
+        else
+            acc += exp(t - m)
+        end
+    end
+    return m + log(acc) - log(log(ρmax))
 end
 
 # The detection rows `keep` selects, with every prior row.
@@ -1135,10 +1303,15 @@ end
 # incidence `As`, weights `w`) and prior rows on the gauge's feasible set
 # `x0 + Z·y`, and the Cholesky factor `F` of the reduced normal matrix
 # `Z'HZ`, from which `_covariance` reads the posterior covariance.
+#
+# `H` is one product over the stacked rows, so its pattern holds every pair of
+# unknowns a row couples even where the row's weight is zero: a sparse sum
+# drops the entries that come out zero, and `_covariance` reads the inverse
+# only on the pattern.
 function _gauge_solve(As, w, rows, basis)
     (; Z, x0) = basis
     M = rows.prior.M
-    H = transpose(As) * Diagonal(w) * As + transpose(M) * M
+    H = transpose([As; M]) * Diagonal([w; ones(eltype(w), size(M, 1))]) * [As; M]
     g = transpose(As) * (w .* rows.val) + transpose(M) * rows.prior.rhs
     K = Symmetric(transpose(Z) * H * Z)
     F = cholesky(K; check = false)
@@ -1181,7 +1354,10 @@ end
 function _lower_entry(S, i, k)
     j, m = minmax(i, k)
     r = nzrange(S, j)
-    return nonzeros(S)[r[searchsortedfirst(view(rowvals(S), r), m)]]
+    p = searchsortedfirst(view(rowvals(S), r), m)
+    (p <= length(r) && rowvals(S)[r[p]] == m) ||
+        error("entry ($m, $j) is outside the stored pattern of the factor")
+    return nonzeros(S)[r[p]]
 end
 
 # The posterior covariance `Z (Z'HZ)⁻¹ Z'` of the station values from the

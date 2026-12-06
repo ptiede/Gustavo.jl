@@ -24,6 +24,7 @@ using StatsAPI: fit
 
 using DimensionalData: AbstractDimArray, hasdim, branches, metadata, @d
 using Statistics: mean, median, median!
+using Dates: DateTime, datetime2unix, unix2datetime, year
 using AstroLib: ct2lst
 
 # The most tasks `sched` runs at once. An upper bound — a scheduler whose chunk
@@ -36,6 +37,7 @@ max_tasks(s::Union{DynamicScheduler, StaticScheduler}) =
 
 include("data/dimensions.jl")
 include("data/io.jl")
+include("data/antab.jl")
 include("data/apriori.jl")
 include("data/utilities.jl")
 include("data/msv4_schema.jl")
@@ -87,6 +89,7 @@ export supports_antenna_heterogeneity
 export scale_weights!, weight_scales, normalize_by_autocorrelations!
 export signal_information, flag_low_signal!
 export apriori_calibrate!, TsysPlacement, ScanMean, LinearInTime, NearestInTime
+export read_antab, Antab
 # The solution surface: the container, its components, and serialization.
 export CalibrationSolution, ComponentFit
 export gains, plot_gain_phases
