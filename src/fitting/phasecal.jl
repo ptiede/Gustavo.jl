@@ -51,7 +51,6 @@ Base.@kwdef struct PhaseCal{T <: Union{PerScan, PerIntegration}, D <: Union{Glob
     end
 end
 PhaseCal(time, delay_time) = PhaseCal{typeof(time), typeof(delay_time)}(time, delay_time)
-solution_name(::PhaseCal) = :phasecal
 
 model_components(s::PhaseCal, spec) = GainModel(;
     phase = (;

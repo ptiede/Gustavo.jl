@@ -316,7 +316,7 @@ end
         )
         layout = CALu.plan_parameters(model, geom.antennas, geom)
         sol = CALu.CalibrationSolution(
-            model, layout, geom, 0.3 .* randn(StableRNG(3), layout.nθ), (;); name = :hand,
+            model, layout, geom, 0.3 .* randn(StableRNG(3), layout.nθ), (;),
         )
         ms, k, bl = _record_cell(ps, args, 1)
         cell = (2, 2, bl, k)

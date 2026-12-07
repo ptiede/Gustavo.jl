@@ -88,7 +88,7 @@ export AbstractFrequencySegmentation, GlobalFrequency, PerSpectralWindow,
 export fit
 export AbstractSolver, ExecutionConfig, ProgressLogger, mapsets, write!
 export outer_executor, inner_executor
-export each_group, model_components, solution_name, solver_gauge
+export each_group, model_components, solver_gauge
 export supports_antenna_heterogeneity
 export scale_weights!, weight_scales, normalize_by_autocorrelations!
 export signal_information, flag_low_signal!

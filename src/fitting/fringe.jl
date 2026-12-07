@@ -36,7 +36,7 @@ function StatsAPI.fit(
     groups = groupby(ps, XRadio.ByScan())
     sizes = [_group_bytes(g) for g in values(groups)]
     read(group) = _read_group(group, inner_executor(exec))
-    return _map_read(read, groups, sizes, exec; stage = :fringe_search) do group
+    return _map_read(read, groups, sizes, exec) do group
         _search_one_scan(search, group, at, inner_executor(exec))
     end
 end
@@ -274,7 +274,7 @@ function StatsAPI.fit(c::FringeClosure, dets::AbstractVector; exec::ExecutionCon
         _peak_height(c.closure.loss) &&
             (info = (; info..., faults = _fault_table(em, geom.antennas, k -> geom.scan_names[scan_of(k)])))
     end
-    return CalibrationSolution(model, layout, geom, θ, info; name = :fringe, spec = sprint(show, c; context = :limit => true))
+    return CalibrationSolution(model, layout, geom, θ, info)
 end
 
 # The closure's EM results for the solution info: the EM iterations per kind;

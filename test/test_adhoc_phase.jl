@@ -59,7 +59,6 @@ end
     ad_n = last(sols_n)
 
     @testset "3-scan full chain: structure, determinism, coherence" begin
-        @test [s.name for s in sols_n] == [:fringe, :bandpass, :adhoc]
         # The adhoc block is really solved (nonzero) on every scan.
         @test any(!=(0), _per_integration_params(ad_n))
         @test ad_n.info.t_pass > 0

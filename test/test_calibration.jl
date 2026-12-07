@@ -26,6 +26,13 @@ const CAL = Gustavo.Calibration
         t0 = 0.0, f0 = 3.5e9,
     )
 
+    twin = CAL.DataGeometry(;
+        nfeed = 2, times = copy(geom.times), scan_of_time = copy(geom.scan_of_time),
+        channel_freqs = copy(geom.channel_freqs), spw_of_chan = copy(geom.spw_of_chan), t0 = 0.0, f0 = 3.5e9,
+    )
+    @test twin == geom && hash(twin) == hash(geom)
+    @test CAL.DataGeometry(; nfeed = 1, times = geom.times, channel_freqs = geom.channel_freqs) != geom
+
     @test CAL.time_segment_ids(CAL.GlobalTime(), geom) == (fill(1, 5), 1)
     @test CAL.time_segment_ids(CAL.PerIntegration(), geom) == (collect(1:5), 5)
     @test CAL.time_segment_ids(CAL.PerScan(), geom) == ([1, 1, 1, 2, 2], 2)
@@ -575,13 +582,18 @@ end
     sol = CAL.CalibrationSolution(model, layout, geom, θ, (;))
 
     # One component per model entry, in model order, each labeled by its path.
-    @test sol.name === :solution && sol.spec == "" && sol.info == (;)
+    @test sol.info == (;)
     @test [c.path for c in sol.components] == [(:phase, :atmos), (:phase, :bp), (:phase, :rl), (:logamp, :amp)]
     @test length(sol) == 4 && collect(sol) == sol.components
     @test haskey(sol, :phase) && haskey(sol, :logamp, :amp) && !haskey(sol, :other) && !haskey(sol, :phase, :nope)
-    # The θ form records `info`, `name` and `spec` as given.
-    noted = CAL.CalibrationSolution(model, layout, geom, θ, (; note = 1); name = :fringe, spec = "S")
-    @test noted.info == (; note = 1) && noted.name === :fringe && noted.spec == "S"
+    # The θ form records `info` as given.
+    noted = CAL.CalibrationSolution(model, layout, geom, θ, (; note = 1))
+    @test noted.info == (; note = 1)
+    # Equality compares geometry, components and info.
+    @test CAL.CalibrationSolution(model, layout, geom, copy(θ)) == sol
+    @test hash(CAL.CalibrationSolution(model, layout, geom, copy(θ))) == hash(sol)
+    @test noted != sol
+    @test CAL.CalibrationSolution(model, layout, geom, θ .+ 1) != sol
     c = first(sol.components)
     @test c isa CAL.ComponentFit
     @test c.component == model.phase.atmos
@@ -621,7 +633,7 @@ end
     # Selections are solutions: by path prefix, or by any predicate.
     @test sol[:phase] isa CAL.CalibrationSolution
     @test length(sol[:phase]) == 3
-    @test sol[:phase].name === sol.name && sol[:phase].info == sol.info
+    @test sol[:phase].info == sol.info
     @test [c.path for c in filter(c -> c.component.Feed isa CAL.SharedFeeds, sol)] == [(:phase, :bp), (:logamp, :amp)]
     @test_throws "holds no component under phase.nope" sol[:phase, :nope]
     @test_throws "holds no component under other; it holds phase.atmos, phase.bp, phase.rl, logamp.amp" sol[:other]
@@ -633,7 +645,7 @@ end
 
     # An empty selection is a solution, but applying it is refused.
     none = filter(_ -> false, sol)
-    @test isempty(none.components) && none.name === sol.name
+    @test isempty(none.components) && none.geom == sol.geom
     @test_throws "holds no components" gains(none)
 
     # A nested subtree (`sbd.delay` / `sbd.constant`) keeps its path.
@@ -663,13 +675,13 @@ end
     model2 = CAL.GainModel(phase = (atmos = atmos2,))
     layout2 = CAL.plan_parameters(model2, nant, geom)
     θ2 = fill(-1.0, layout2.nθ)
-    bpsol = CAL.CalibrationSolution(model, layout, geom, θ; name = :bandpass)
-    frsol = CAL.CalibrationSolution(model2, layout2, geom, θ2; name = :fringe)
+    bpsol = CAL.CalibrationSolution(model, layout, geom, θ)
+    frsol = CAL.CalibrationSolution(model2, layout2, geom, θ2)
     @test vec(parent(only(bpsol[:phase, :atmos].components).params)) == θ[rng[1]]
     @test all(==(-1.0), only(frsol[:phase, :atmos].components).params)
     @test parent(gains(bpsol)) ≈ parent(gains(bpsol[:phase])) .* parent(gains(bpsol[:logamp]))
     @test_throws "components repeat: phase.atmos" CAL.CalibrationSolution(
-        geom, :joint, vcat(bpsol.components, frsol.components),
+        geom, vcat(bpsol.components, frsol.components),
     )
 
     # A path starts at :phase or :logamp; a geometry must name its stations.
@@ -1000,17 +1012,17 @@ end
         c = only(solv[:phase, :bandpass].components)
         d = dims(c.params)
         relabeled = CAL.ComponentFit(c.path, c.component, DimArray(parent(c.params), (d[1:3]..., Ti([9.0]), d[5])))
-        @test_throws "Ti axis is [9.0]" gains(CAL.CalibrationSolution(geom, :solution, [relabeled]))
+        @test_throws "Ti axis is [9.0]" gains(CAL.CalibrationSolution(geom, [relabeled]))
         other_antennas = CAL.ComponentFit(c.path, c.component, DimArray(parent(c.params), (d[1:4]..., Gustavo.AntennaName(["A", "B", "Z"]))))
-        @test_throws "antenna `Z` is not among" gains(CAL.CalibrationSolution(geom, :solution, [other_antennas]))
+        @test_throws "antenna `Z` is not among" gains(CAL.CalibrationSolution(geom, [other_antennas]))
         short = CAL.ComponentFit(c.path, c.component, c.params[Ti(1:1), Gustavo.Frequency(1:2)])
-        @test_throws DimensionMismatch gains(CAL.CalibrationSolution(geom, :solution, [short]))
+        @test_throws DimensionMismatch gains(CAL.CalibrationSolution(geom, [short]))
     end
 
     @testset "a component over some antennas leaves the others at unit gain" begin
         c = only(solv[:phase, :delay].components)
         sub = CAL.ComponentFit(c.path, c.component, c.params[Gustavo.AntennaName(At(["A", "C"]))])
-        g = parent(gains(CAL.CalibrationSolution(geom, :solution, [sub])))
+        g = parent(gains(CAL.CalibrationSolution(geom, [sub])))
         full = parent(gains(solv[:phase, :delay]))
         @test all(==(1), g[:, :, 2, :])
         @test g[:, :, [1, 3], :] == full[:, :, [1, 3], :]

@@ -53,7 +53,6 @@ _by_channel(p) = permutedims(dropdims(parent(p); dims = 1), (2, 1, 3, 4))
         @test length(fr_n.components) == 3
         @test any(!=(0), _bp_phase(bp_n))
         @test any(!=(0), _bp_amp(bp_n))
-        @test bp_n.name === :bandpass
         @test [c.path for c in bp_n.components] == [(:phase, :bandpass), (:logamp, :bandpass)]
         @test bp_n.info.nscans == length(XRadio.groupby(ps, XRadio.ByScan()))
         @test bp_n.info.t_pass > 0
@@ -87,7 +86,6 @@ _by_channel(p) = permutedims(dropdims(parent(p); dims = 1), (2, 1, 3, 4))
     @testset "path selection" begin
         bpp = bp_n[:phase, :bandpass]
         @test [c.path for c in bpp.components] == [(:phase, :bandpass)]
-        @test bpp.name === :bandpass
         @test _bp_phase(bpp) == _bp_phase(bp_n)
         @test bpp.geom.antennas == bp_n.geom.antennas
         # A solution with no bandpass component refuses the selection.
@@ -172,12 +170,11 @@ _by_channel(p) = permutedims(dropdims(parent(p); dims = 1), (2, 1, 3, 4))
                 g.times, g.scan_of_time, g.channel_freqs, g.spw_of_chan, g.channel_widths, g.t0, g.f0,
                 g.scan_names, g.spw_names, others, g.nfeed,
             ),
-            bps.name,
             [
                 CAL.ComponentFit(c.path, c.component, DimArray(parent(c.params), (dims(c.params)[1:4]..., AntennaName(others))))
                     for c in bps.components
             ],
-            bps.info; spec = bps.spec,
+            bps.info,
         )
         @test_throws "shares no antenna with this data" correct(strangers, uvsub)
     end

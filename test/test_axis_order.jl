@@ -49,7 +49,6 @@
             )
             a = _fit_one(spec, ps)
             b = _fit_one(spec, other)
-            @test a.name === b.name
             @test maximum(abs, θ(a)) > 0
             @test isequal(θ(a), θ(b))
         end

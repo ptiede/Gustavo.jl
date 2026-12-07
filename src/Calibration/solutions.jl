@@ -52,19 +52,16 @@ Base.show(io::IO, c::ComponentFit) = print(
 )
 
 """
-    CalibrationSolution(geom, name, components, info = (;); spec = "")
-    CalibrationSolution(model, layout, geom, θ, info = (;); name = :solution, spec = "")
+    CalibrationSolution(geom, components, info = (;))
+    CalibrationSolution(model, layout, geom, θ, info = (;))
 
 What one fit solved: the list `components` of [`ComponentFit`](@ref)s
 over the geometry `geom`, whose `antennas` name every station a component may
 carry. Gains compose multiplicatively across components.
 
-- `name` names the solution (`:fringe`, `:bandpass`, `:adhoc`).
 - `info` holds the fit's diagnostics (detections, per-scan SNR, timing, the
   fringe fit's unconstrained `flagged_ant` / `flagged_feed` / `flagged_scan`,
   …) and the run's (`nscan`, task counts).
-- `spec` is the specification that was fit, its gauge included, as text for
-  the record.
 
 Any subset of the components is a solution: `filter(pred, sol)`,
 `sol[:phase, :mbd]` (the components under a path). The fields are the
@@ -74,14 +71,16 @@ fitting the next.
 
 The second form builds a solution from a flat parameter vector `θ` laid out by
 `layout` (1-based, `length(θ) == layout.nθ`), copying θ.
+
+Two solutions are `==` when their geometry, components and `info` are. `info`
+holds the fit's wall times (`t_pass`, `timing`), so two fits of the same data
+are not `==`; a solution and its [`load_solution`](@ref) copy are.
 """
 struct CalibrationSolution{G <: DataGeometry}
     geom::G
-    name::Symbol
     components::Vector{ComponentFit}
     info::NamedTuple
-    spec::String
-    function CalibrationSolution{G}(geom, name, components, info, spec) where {G}
+    function CalibrationSolution{G}(geom, components, info) where {G}
         isempty(geom.antennas) && throw(
             ArgumentError(
                 "a solution's geometry must name its antennas; build it with `DataGeometry(ps)` " *
@@ -92,23 +91,21 @@ struct CalibrationSolution{G <: DataGeometry}
         allunique(labels) || throw(
             ArgumentError("CalibrationSolution: components repeat: $(join(unique(filter(l -> count(==(l), labels) > 1, labels)), ", "))")
         )
-        return new{G}(geom, name, components, info, spec)
+        return new{G}(geom, components, info)
     end
 end
 
 function CalibrationSolution(
-        geom::DataGeometry, name::Symbol, components::AbstractVector{<:ComponentFit},
-        info::NamedTuple = NamedTuple(); spec::AbstractString = "",
+        geom::DataGeometry, components::AbstractVector{<:ComponentFit}, info::NamedTuple = NamedTuple(),
     )
-    return CalibrationSolution{typeof(geom)}(geom, name, collect(ComponentFit, components), info, String(spec))
+    return CalibrationSolution{typeof(geom)}(geom, collect(ComponentFit, components), info)
 end
 
 function CalibrationSolution(
         model::GainModel, layout::ParameterLayout, geom::DataGeometry,
-        θ::AbstractVector, info::NamedTuple = NamedTuple();
-        name::Symbol = :solution, spec::AbstractString = "",
+        θ::AbstractVector, info::NamedTuple = NamedTuple(),
     )
-    return CalibrationSolution(geom, name, _solved_components(model, layout, θ, geom), info; spec)
+    return CalibrationSolution(geom, _solved_components(model, layout, θ, geom), info)
 end
 
 Base.:(==)(a::ComponentFit, b::ComponentFit) =
@@ -116,11 +113,17 @@ Base.:(==)(a::ComponentFit, b::ComponentFit) =
 Base.hash(c::ComponentFit, h::UInt) =
     hash(c.params, hash(c.component, hash(c.path, hash(:ComponentFit, h))))
 
+Base.:(==)(a::CalibrationSolution, b::CalibrationSolution) =
+    a.geom == b.geom && a.components == b.components && a.info == b.info
+# `info` is left out: a `DimStack` in it hashes by identity.
+Base.hash(sol::CalibrationSolution, h::UInt) =
+    hash(sol.components, hash(sol.geom, hash(:CalibrationSolution, h)))
+
 # ── Selection ────────────────────────────────────────────────────────────────
 
 # The solution holding `components`, with `sol`'s diagnostics.
 _with_components(sol::CalibrationSolution, components) =
-    CalibrationSolution{typeof(sol.geom)}(sol.geom, sol.name, collect(ComponentFit, components), sol.info, sol.spec)
+    CalibrationSolution{typeof(sol.geom)}(sol.geom, collect(ComponentFit, components), sol.info)
 
 """
     filter(pred, sol::CalibrationSolution) -> CalibrationSolution
@@ -156,7 +159,6 @@ Base.eltype(::Type{<:CalibrationSolution}) = ComponentFit
 
 function Base.show(io::IO, ::MIME"text/plain", sol::CalibrationSolution)
     println(io, "CalibrationSolution")
-    println(io, "  Name      : ", sol.name)
     println(io, "  Grid      : ", length(sol.geom.antennas), " antennas × ", nchannels(sol.geom), " channels × ", ntimes(sol.geom), " times")
     print(io, "  Components:")
     for c in sol.components

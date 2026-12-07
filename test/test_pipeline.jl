@@ -84,7 +84,6 @@ end
         ), ps,
     )
     @test all(s -> s isa CAL.CalibrationSolution, sols)
-    @test [s.name for s in sols] == [:fringe, :bandpass, :adhoc]
     @test all(s -> !isempty(s.components), sols)
 
     corr = _calibrate_chain(sols, ps)
@@ -105,17 +104,11 @@ end
 
     @testset "save / load round-trip" begin
         path = tempname()
-        CAL.save_solution(path, OrderedDict(s.name => s for s in sols))
+        names = [:fringe, :bandpass, :adhoc]
+        CAL.save_solution(path, OrderedDict(zip(names, sols)))
         back = CAL.load_solution(path)
-        @test collect(keys(back)) == [s.name for s in sols]
-        for (sol, sol2) in zip(sols, values(back))
-            @test sol2.geom.times == sol.geom.times
-            @test sol2.geom.channel_freqs == sol.geom.channel_freqs
-            @test sol2.geom.channel_widths == sol.geom.channel_widths
-            @test sol2.components == sol.components
-            @test sol2.name == sol.name
-            @test sol2.spec == sol.spec
-        end
+        @test collect(keys(back)) == names
+        @test collect(values(back)) == sols
         bp, bp2 = sols[2], back[:bandpass]
         @test bp2.info.phase_status == bp.info.phase_status
         @test eltype(bp2.info.phase_status) == FP.TrackStatus
@@ -149,7 +142,7 @@ end
         sol = first(sols)
         @test occursin("CalibrationSolution", sprint(show, sol))
         @test occursin("CalibrationSolution", sprint(show, MIME"text/plain"(), sol))
-        @test occursin("Name      : fringe", sprint(show, MIME"text/plain"(), sol))
+        @test occursin("Components:", sprint(show, MIME"text/plain"(), sol))
         @test occursin("ComponentFit", sprint(show, first(sol.components)))
     end
 end
@@ -669,26 +662,23 @@ end
 
     # Stage timers land in the solution info and print; the progress callback
     # fires per completed scan of each pass (plus a done=0 pass announcement).
-    events = Tuple{Symbol, Int, Int}[]
+    events = Tuple{Int, Int}[]
     gauge = PinAntenna(1)
     sols = _fit_chain(
         (
             FringeClosure(; gauge), Bandpass(; model = _bandpass_model(), gauge),
             Adhoc(; gauge),
         ), ps;
-        exec = ExecutionConfig(progress = (st, d, t) -> push!(events, (st, d, t))),
+        exec = ExecutionConfig(progress = (d, t) -> push!(events, (d, t))),
     )
     ngroups = length(XRadio.groupby(ps, XRadio.ByScan()))
-    # Stages report under the search's name and each solver's `solution_name` name.
-    for st in (:fringe_search, :adhoc)
-        ev = [(d, t) for (s2, d, t) in events if s2 == st]
-        @test !isempty(ev)
-        total = ev[1][2]
-        st === :fringe_search && @test total == ngroups
-        @test sort([d for (d, _) in ev]) == collect(0:total)   # announcement + every scan
-        @test all(t == total for (_, t) in ev)
+    @test first(events) == (0, ngroups)                        # the search's pass comes first
+    starts = findall(e -> e[1] == 0, events)
+    for (a, b) in zip(starts, [starts[2:end] .- 1; length(events)])
+        total = events[a][2]
+        @test first.(events[a:b]) == 0:total                   # announcement + every scan
+        @test all(e -> e[2] == total, events[a:b])
     end
-    @test any(e -> e[1] === :bandpass, events)                 # bandpass enabled by default
     bandpass_info, adhoc_info = (s.info for s in sols[2:end])
     @test adhoc_info.t_pass > 0 && bandpass_info.t_pass >= 0
     @test all(s -> s.info.ntasks_used >= 1 && s.info.inner_tasks >= 1, sols[2:end])
@@ -703,18 +693,17 @@ end
 
     # The bandpass/adhoc chain still produces a working solve on a
     # single-scan set (the stage-B/bandpass/adhoc chain is intact).
-    ev2 = Tuple{Symbol, Int, Int}[]
+    ev2 = Tuple{Int, Int}[]
     gauge = PinAntenna(1)
     solsc = _fit_chain(
         (
             FringeClosure(; gauge), Bandpass(; model = _bandpass_model(), gauge),
             Adhoc(; gauge),
         ), ps;
-        exec = ExecutionConfig(progress = (st, d, t) -> push!(ev2, (st, d, t))),
+        exec = ExecutionConfig(progress = (d, t) -> push!(ev2, (d, t))),
     )
     @test all(s -> s isa CAL.CalibrationSolution, solsc)
-    bp2 = [(d, t) for (s2, d, t) in ev2 if s2 === :bandpass]
-    @test !isempty(bp2) && bp2[1][2] == 1                     # one scan in this set
+    @test !isempty(ev2) && all(e -> e[2] == 1, ev2)           # one scan in this set
     l2 = first(values(_calibrate_chain(solsc, ps)))
     b2 = findfirst(pr -> pr[1] != pr[2], collect(XRadio.baselines(l2)))
     @test _coherence(Gustavo._cell_plane(l2[:visibility], b2, 1), Gustavo._cell_plane(l2[:weight], b2, 1)) > 0.99

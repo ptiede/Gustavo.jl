@@ -62,8 +62,7 @@ include("test_adhoc.jl")
 # End-to-end CalibrationSolution + fit pipeline (Phase 6).
 include("test_pipeline.jl")
 
-# The calibration surface: fit and calibrate, gauges, the specification record,
-# defaults.
+# The calibration surface: fit and calibrate, gauges, defaults.
 # Reuses _build_fringe_ps + CAL/FP aliases from test_pipeline.jl.
 include("test_calibration_surface.jl")
 

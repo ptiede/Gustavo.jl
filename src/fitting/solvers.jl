@@ -41,7 +41,6 @@ Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge} <: AbstractSolve
         return new{M, G}(model, smoother, gauge)
     end
 end
-solution_name(::Bandpass) = :bandpass
 
 """
     Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), hyper_optimizer = LBFGSB(m = 20),
@@ -83,7 +82,6 @@ Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, O} <: AbstractSolve
         return new{M, G, O}(model, gauge, hyper_optimizer, hyper_tolerance)
     end
 end
-solution_name(::Adhoc) = :adhoc
 
 solver_gauge(s::Union{Bandpass, Adhoc}) = s.gauge
 

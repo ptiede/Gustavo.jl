@@ -1,4 +1,4 @@
-# Solver interface tests (protocol, specification record, solutions of a chain
+# Solver interface tests (protocol, solutions of a chain
 # of fits, and the fit/calibrate verbs), on ProcessingSets from `_build_fringe_ps`. Uses
 # the CAL/FP aliases from test_pipeline.jl (included earlier in runtests.jl).
 
@@ -11,7 +11,6 @@ struct _ProtoProbe <: Gustavo.AbstractSolver end
 # A third-party solver that reads the data twice and reports each group's first
 # time.
 struct _TwoPassSolver <: Gustavo.AbstractSolver end
-Gustavo.solution_name(::_TwoPassSolver) = :twopass
 _first_time(group) = minimum(ms -> minimum(XRadio.times(ms)), values(group))
 function Gustavo.solve(::_TwoPassSolver, ctx)
     first_t = Gustavo.each_group(_first_time, ctx)
@@ -37,7 +36,6 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
     @testset "solver protocol defaults" begin
         s = _ProtoProbe()
         @test Gustavo.model_components(s, nothing) == GainModel()
-        @test Gustavo.solution_name(s) == :nothing
         ps, _ = _build_fringe_ps()
         @test_throws "does not define `Gustavo.solve(::_ProtoProbe, ctx)`" fit(
             _ProtoProbe(), ps,
@@ -59,8 +57,6 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
     end
 
     @testset "built-in solver declarations" begin
-        @test Gustavo.solution_name(Bandpass(; model = _bandpass_model(), gauge)) == :bandpass
-        @test Gustavo.solution_name(Adhoc(; gauge)) == :adhoc
         # The default fringe model (every term per-scan) closes each scan on
         # its own.
         @test Gustavo._closes_per_scan(default_fringe_model())
@@ -113,10 +109,8 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
         fr, bp, ad = sols
 
         @test all(s -> s isa CAL.CalibrationSolution, sols)
-        @test [s.name for s in sols] == [:fringe, :bandpass, :adhoc]
         @test all(s -> all(c -> c isa CAL.ComponentFit, s.components), sols)
         @test all(s -> s.info isa NamedTuple, sols)
-        @test all(s -> occursin("PinAntenna{Int64}(1)", s.spec), sols)
         @test_throws "holds no component under bogus" fr[:bogus]
 
         # The fringe closure's unconstrained stations are its own diagnostics.
@@ -157,7 +151,6 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
         # A path prefix selects the components under it; their gains multiply.
         ph = sol[:phase]
         @test !isempty(ph.components)
-        @test ph.name === :fringe
         @test haskey(sol, :phase) && haskey(sol, :phase, :mbd) && !haskey(sol, :phase, :bogus)
         g_group = ones(ComplexF64, size(gains(sol)))
         for c in ph.components
@@ -182,8 +175,8 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
         ps, _ = _build_fringe_ps()
         fr, bp, _ = _fit_chain(_full_chain(), ps)
         sol = CAL.CalibrationSolution(
-            fr.geom, fr.name, fr.components,
-            (; fr.info..., flagged_ant = ["A2"], flagged_feed = [2], flagged_scan = [1], flagged_window = [""]); spec = fr.spec,
+            fr.geom, fr.components,
+            (; fr.info..., flagged_ant = ["A2"], flagged_feed = [2], flagged_scan = [1], flagged_window = [""]),
         )
         @test Gustavo._solution_flag_sets(sol) == Set([("A2", 2, 1, "")])
         @test Gustavo._solution_flag_sets(sol[:phase, :mbd]) == Set([("A2", 2, 1, "")])
@@ -228,15 +221,11 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
         foreach(ms -> scale_weights!(ms, ws), values(scaled))
         sols = _fit_chain(_full_chain(), scaled)
         dir = mktempdir()
-        for sol in sols
-            path = joinpath(dir, "$(sol.name).zarr")
+        for (name, sol) in zip(("fringe", "bandpass", "adhoc"), sols)
+            path = joinpath(dir, "$name.zarr")
             CAL.save_solution(path, sol)
             back = CAL.load_solution(path)
-            @test back.components == sol.components
-            @test back.name == sol.name
-            @test back.info == sol.info
-            @test back.spec == sol.spec
-            @test back.geom.antennas == sol.geom.antennas && back.geom.times == sol.geom.times
+            @test back == sol && hash(back) == hash(sol)
             @test parent(gains(back)) == parent(gains(sol))
         end
 
@@ -246,7 +235,7 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
         @test_throws "not a Gustavo solution store" CAL.load_solution(joinpath(path, "geometry"))
 
         # A diagnostic with no stored form fails the save and leaves nothing behind.
-        bad = CalibrationSolution(sol.geom, sol.name, sol.components, (; hook = x -> x))
+        bad = CalibrationSolution(sol.geom, sol.components, (; hook = x -> x))
         badpath = joinpath(dir, "bad.zarr")
         @test_throws "cannot save info.hook" CAL.save_solution(badpath, bad)
         @test !ispath(badpath)

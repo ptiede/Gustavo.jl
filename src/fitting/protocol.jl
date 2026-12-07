@@ -44,15 +44,6 @@ smoother.
 supports_antenna_heterogeneity(solver::AbstractSolver) = false
 
 """
-    solution_name(solver::AbstractSolver) -> Symbol
-
-The capability this solver contributes (`:fringe`, `:bandpass`, `:adhoc`, …):
-names its solution (`sol.name`) and labels its progress-callback stage.
-Default: `:nothing`.
-"""
-solution_name(solver::AbstractSolver) = :nothing
-
-"""
     solver_gauge(solver::AbstractSolver) -> Union{Nothing, AbstractGauge}
 
 The gauge this solver fixes its undetermined station values with. `fit` resolves
@@ -110,7 +101,6 @@ struct SolveContext{
     groups::G
     sizes::Vector{Int}
     exec::X
-    stage::Symbol
     passes::Vector{_PassTiming}
 end
 
@@ -132,7 +122,7 @@ function each_group(f::F, ctx::SolveContext) where {F}
         data = _read_group(group, inner_executor(ctx.exec))
         return (; data, decode = (time_ns() - ta) / 1.0e9)
     end
-    out = _map_read(read, ctx.groups, ctx.sizes, ctx.exec; stage = ctx.stage) do (; data, decode)
+    out = _map_read(read, ctx.groups, ctx.sizes, ctx.exec) do (; data, decode)
         tb = time_ns()
         r = f(data)
         (; decode, work = (time_ns() - tb) / 1.0e9, r)
@@ -158,13 +148,13 @@ end
 
 const _PROGRESS_LOCK = ReentrantLock()
 
-_report_progress(::Nothing, stage, done, total) = nothing
-function _report_progress(cb, stage, done, total)
+_report_progress(::Nothing, done, total) = nothing
+function _report_progress(cb, done, total)
     lock(_PROGRESS_LOCK) do
         try
-            cb(stage, Int(done), Int(total))
+            cb(Int(done), Int(total))
         catch err
-            @warn "progress callback failed" stage err maxlog = 1
+            @warn "progress callback failed" err maxlog = 1
         end
     end
     return nothing
@@ -172,16 +162,16 @@ end
 
 # `work(group)` over `groups` (their values) on the outer scheduler, heaviest
 # first by `sizes`, with the results in group order and
-# `(stage, done, total)` reported to the run's progress callback.
-function _map_groups(work::F, groups, sizes, exec::ExecutionConfig; stage::Symbol) where {F}
+# `(done, total)` reported to the run's progress callback.
+function _map_groups(work::F, groups, sizes, exec::ExecutionConfig) where {F}
     items = collect(values(groups))
     total = length(items)
     progress = exec.progress
-    _report_progress(progress, stage, 0, total)
+    _report_progress(progress, 0, total)
     done = Threads.Atomic{Int}(0)
     function wrapped(group)
         r = work(group)
-        _report_progress(progress, stage, Threads.atomic_add!(done, 1) + 1, total)
+        _report_progress(progress, Threads.atomic_add!(done, 1) + 1, total)
         return r
     end
     return _scheduled_map(wrapped, items, sizes; executor = outer_executor(exec))
@@ -193,9 +183,9 @@ end
 # worked on and the one being read: concurrent reads would each hold their
 # decompression buffers, and a finished group, having outlived young
 # collections, waits for a full one.
-function _map_read(work::F, read::R, items, sizes, exec::ExecutionConfig; stage::Symbol) where {F, R}
-    max_tasks(outer_executor(exec)) > 1 || return _map_groups(work ∘ read, items, sizes, exec; stage)
-    return _map_groups(items, sizes, exec; stage) do item
+function _map_read(work::F, read::R, items, sizes, exec::ExecutionConfig) where {F, R}
+    max_tasks(outer_executor(exec)) > 1 || return _map_groups(work ∘ read, items, sizes, exec)
+    return _map_groups(items, sizes, exec) do item
         data = lock(() -> read(item), _READ_LOCK)
         r = work(data)
         data = nothing

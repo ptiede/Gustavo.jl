@@ -18,7 +18,7 @@ function _hand_solution(geom; info = (;), seed = 7)
     layout = CALc.plan_parameters(model, geom.antennas, geom)
     θ = 0.3 .* randn(StableRNG(seed), layout.nθ)
     return CALc.CalibrationSolution(
-        model, layout, geom, θ, info; name = :hand,
+        model, layout, geom, θ, info,
     )
 end
 
@@ -118,7 +118,7 @@ end
     end
 
     @testset "calibrate! matches antennas by name" begin
-        @test_throws "must name its antennas" CALc.CalibrationSolution(_with_antennas(geom, String[]), sol.name, sol.components)
+        @test_throws "must name its antennas" CALc.CalibrationSolution(_with_antennas(geom, String[]), sol.components)
         strangers = _hand_solution(_with_antennas(geom, ["X1", "X2", "X3", "X4"]))
         @test_throws "shares no antenna" calibrate!(strangers, fresh())
         # A station the solution lacks: its cross baselines are flagged under

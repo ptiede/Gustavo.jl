@@ -50,7 +50,7 @@
         θ = zeros(layout.nθ)
         θ[plan_off1(shared)[2, 1, 1, 1]] = 2.0e-9      # station 2 per-scan (feed-common) delay: 2 ns
         θ[plan_off1(rel)[2, 2, 1, 1]] = 0.5e-9      # station 2 inter-feed delay: +0.5 ns on feed 2
-        sol = CAL.CalibrationSolution(model, layout, geom, θ, (; nscan = 1); name = :fringe)
+        sol = CAL.CalibrationSolution(model, layout, geom, θ, (; nscan = 1))
 
         st = FP.fringe_antenna_solutions(sol)
         @test st isa DimStack
@@ -70,7 +70,7 @@
         )
         θ2 = zeros(layout.nθ)
         θ2[plan_off1(rplan)[3, 1, 1, 1]] = 1.0e-3       # 1 mHz
-        sol2 = CAL.CalibrationSolution(model, layout, geom, θ2, (; nscan = 1); name = :fringe)
+        sol2 = CAL.CalibrationSolution(model, layout, geom, θ2, (; nscan = 1))
         st2 = FP.fringe_antenna_solutions(sol2)
         @test st2.rate[Gustavo.Scan(1), AntennaName(3), Feed(1)] ≈ 1.0e-3
     end

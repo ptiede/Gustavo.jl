@@ -1,5 +1,4 @@
-# The calibration surface: `fit`, `calibrate`, gauges, the
-# specification record, defaults.
+# The calibration surface: `fit`, `calibrate`, gauges, defaults.
 # Reuses `_build_fringe_ps` and the CAL/FP aliases from test_pipeline.jl
 # (included earlier in runtests.jl).
 
@@ -10,8 +9,6 @@
         sols = _fit_chain((FringeClosure(; gauge), Bandpass(; model = _bandpass_model(), gauge), Adhoc(; gauge)), ps)
         @test all(s -> s isa CAL.CalibrationSolution, sols)
         @test all(s -> length(s.geom.antennas) == 4, sols)
-        @test [s.name for s in sols] == [:fringe, :bandpass, :adhoc]
-        @test startswith(first(sols).spec, "FringeClosure")
         out = _calibrate_chain(sols, ps)
         @test out isa XRadio.ProcessingSet
         @test collect(keys(out)) == collect(keys(ps))
@@ -37,7 +34,6 @@
         # A standalone Bandpass fit needs no fringe fit, no anchor check, and
         # no fringe-estimator diagnostics.
         sol = fit(Bandpass(; model = _bandpass_model(), gauge = PinAntenna(2)), ps)
-        @test sol.name === :bandpass
         @test !haskey(sol.info, :search)
         @test length(sol.geom.antennas) == 4
         @test calibrate(sol, ps) isa XRadio.ProcessingSet
@@ -94,7 +90,7 @@ end
     end
 
     @testset "ExecutionConfig carries the progress callback's type" begin
-        cb = (stage, done, total) -> nothing
+        cb = (done, total) -> nothing
         e = ExecutionConfig(progress = cb)
         @test fieldtype(typeof(e), :progress) === typeof(cb)
         @test isconcretetype(typeof(ExecutionConfig()))
@@ -106,10 +102,10 @@ end
     @testset "ProgressLogger" begin
         buf = IOBuffer()
         p = ProgressLogger(min_interval = 0, io = buf)
-        p(:fringe, 0, 3)
-        p(:fringe, 1, 3)
-        p(:fringe, 2, 3)
-        p(:fringe, 3, 3)
+        p(0, 3)
+        p(1, 3)
+        p(2, 3)
+        p(3, 3)
         lines = split(strip(String(take!(buf))), '\n')
         @test length(lines) == 4
         @test occursin("starting", lines[1]) && occursin("3 scan groups", lines[1])
@@ -120,29 +116,29 @@ end
         # Intermediate scans are throttled; only the always-on start/finish print.
         buf2 = IOBuffer()
         p2 = ProgressLogger(min_interval = 3600, io = buf2)
-        p2(:fringe, 0, 3)
-        p2(:fringe, 1, 3)
-        p2(:fringe, 2, 3)
-        p2(:fringe, 3, 3)
+        p2(0, 3)
+        p2(1, 3)
+        p2(2, 3)
+        p2(3, 3)
         lines2 = split(strip(String(take!(buf2))), '\n')
         @test length(lines2) == 2
         @test occursin("starting", lines2[1])
         @test occursin("done", lines2[2])
 
-        # A new stage (or a repeated pass restarting at done == 0) always
-        # reports, regardless of the throttle.
+        # A pass restarting at done == 0 always reports, regardless of the
+        # throttle.
         buf3 = IOBuffer()
         p3 = ProgressLogger(min_interval = 3600, io = buf3)
-        p3(:fringe, 0, 2)
-        p3(:fringe, 2, 2)
-        p3(:bandpass, 0, 1)
-        p3(:bandpass, 1, 1)
+        p3(0, 2)
+        p3(2, 2)
+        p3(0, 1)
+        p3(1, 1)
         lines3 = split(strip(String(take!(buf3))), '\n')
         @test length(lines3) == 4
-        @test occursin("fringe", lines3[1]) && occursin("fringe", lines3[2])
-        @test occursin("bandpass", lines3[3]) && occursin("bandpass", lines3[4])
+        @test occursin("starting", lines3[1]) && occursin("2/2", lines3[2])
+        @test occursin("starting", lines3[3]) && occursin("1/1", lines3[4])
 
-        # Wired through real fits: each fit's stage is named in the log.
+        # Wired through real fits: each pass is logged.
         buf4 = IOBuffer()
         sols = _fit_chain(
             (FringeClosure(; gauge = PinAntenna(1)), Bandpass(; model = _bandpass_model(), gauge = PinAntenna(1))), ps;
@@ -150,20 +146,10 @@ end
         )
         @test all(s -> s isa CAL.CalibrationSolution, sols)
         out = String(take!(buf4))
-        @test occursin("fringe", out) && occursin("bandpass", out)
+        @test count("starting", out) >= 2
     end
 
-    @testset "the solution records its specification, gauge included" begin
-        ff = FringeClosure(; gauge = PinAntenna("A1"))
-        sol = _fringe_fit(ps, ff)
-        @test sol.spec == sprint(show, ff; context = :limit => true)
-        # The gauge as given, not as resolved against the stations.
-        @test occursin(sprint(show, PinAntenna("A1")), sol.spec)
-        # A selection carries it along.
-        @test sol[:phase].spec == sol.spec
-
-        # A bare index is not a gauge, so it is rejected rather than silently
-        # treated as one.
+    @testset "a bare index is not a gauge" begin
         @test_throws "`gauge` must be an AbstractGauge, got 2" FringeClosure(; gauge = 2)
     end
 end
@@ -180,7 +166,7 @@ end
         )
             for c in sol.components
     ]
-    sold = CAL.CalibrationSolution(sol.geom, sol.name, rewrapped, sol.info; spec = sol.spec)
+    sold = CAL.CalibrationSolution(sol.geom, rewrapped, sol.info)
     @test all(parent(c.params) isa SubArray for c in sold.components)
 
     a = calibrate(sol, ps)

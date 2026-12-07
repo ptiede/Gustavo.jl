@@ -36,9 +36,8 @@ The solver carries its own gauge ([`solver_gauge`](@ref)); `fit` resolves its
 station codes against the data's antenna table. `exec` (an
 [`ExecutionConfig`](@ref)) supplies the schedulers and progress callback.
 
-The solution is a [`CalibrationSolution`](@ref): the solved components, the
-solver's diagnostics in `sol.info`, and the solver, its gauge included, as
-text in `sol.spec`.
+The solution is a [`CalibrationSolution`](@ref): the solved components and the
+solver's diagnostics in `sol.info`.
 """
 function StatsAPI.fit(
         solver::AbstractSolver, ps::XRadio.ProcessingSet;
@@ -123,7 +122,7 @@ function calibrate!(
     flagged = apply_flags ? _solution_flag_sets(sol) : nothing
     geom = DataGeometry(ps)
     members = collect(values(ps))
-    _map_groups(members, zeros(Int, length(members)), exec; stage = :output) do ms
+    _map_groups(members, zeros(Int, length(members)), exec) do ms
         _apply_solution!(ms, app, geom, flagged; flag_bad, apply_flags, executor = inner_executor(exec))
     end
     return ps
@@ -259,8 +258,7 @@ function _run_solver(solver::AbstractSolver, exec::ExecutionConfig, ps::XRadio.P
         ),
     )
     return CalibrationSolution(
-        ctx.model, ctx.layout, geom, ctx.θ, (; _run_info(groups, exec)..., _with_timing(info, ctx, t0)...);
-        name = solution_name(solver), spec = sprint(show, solver; context = :limit => true),
+        ctx.model, ctx.layout, geom, ctx.θ, (; _run_info(groups, exec)..., _with_timing(info, ctx, t0)...),
     )
 end
 
@@ -278,7 +276,7 @@ function _solver_context(solver::AbstractSolver, spec, gauge, groups, sizes, exe
     layout = plan_parameters(model, antennas, spec.geom; require_nonempty = false)
     return SolveContext(
         model, layout, spec.geom, zeros(layout.nθ), gauge, length(antennas),
-        groups, sizes, exec, solution_name(solver), _PassTiming[],
+        groups, sizes, exec, _PassTiming[],
     )
 end
 

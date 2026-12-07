@@ -9,11 +9,6 @@
 DimensionalData.@dim FreqGroup "Frequency group"
 DimensionalData.@dim Triangle "Antenna triangle"
 
-function _fringe_info(sol::CalibrationSolution)
-    sol.name === :fringe || throw(ArgumentError("the solution is not a fringe solution; it holds $(repr(sol.name))"))
-    return sol.info
-end
-
 _scan_dim(names) = Scan(DimensionalData.Lookups.Categorical(collect(String, names); order = DimensionalData.Lookups.Unordered()))
 
 """
@@ -91,7 +86,6 @@ reads back as 0, indistinguishable from a solved zero. Mask it with
 [`fringe_antenna_flags`](@ref).
 """
 function fringe_antenna_solutions(sol::CalibrationSolution)
-    _fringe_info(sol)
     groups = Calibration._applied(sol).groups
     length(groups) == 1 || throw(
         ArgumentError(
@@ -157,7 +151,7 @@ every product with a flagged (station, feed) on either side in that scan and
 window (`apply_flags = true`).
 """
 function fringe_antenna_flags(sol::CalibrationSolution)
-    info = _fringe_info(sol)
+    info = sol.info
     d = (_scan_dim(sol.geom.scan_names), _antenna_dim(sol.geom.antennas), Feed(1:sol.geom.nfeed))
     flags = fill(false, d)
     for i in eachindex(info.flagged_ant, info.flagged_feed, info.flagged_scan)

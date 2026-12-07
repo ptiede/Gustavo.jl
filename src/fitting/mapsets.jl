@@ -23,7 +23,7 @@ Measurement Sets are read on its `inner_executor`. With more than one task,
 `f` must be safe to run concurrently; the units are read one at a time, and
 each is released and collected before its task reads the next, so memory holds
 the units `f` is running on and the one being read. `exec.progress` receives
-`(:mapsets, done, total)` as units finish.
+`(done, total)` as units finish.
 
 ```julia
 gauge = PinAntenna(1)
@@ -41,7 +41,7 @@ bp = fit(Bandpass(; model, gauge), ProcessingSet(averaged))
 function mapsets(f, src; exec::ExecutionConfig = ExecutionConfig())
     units = collect(values(src))
     sizes = [_unit_bytes(u) for u in units]
-    results = _map_read(f, unit -> _read_unit(unit, inner_executor(exec)), units, sizes, exec; stage = :mapsets)
+    results = _map_read(f, unit -> _read_unit(unit, inner_executor(exec)), units, sizes, exec)
     return OrderedDict(zip(keys(src), results))
 end
 

@@ -348,8 +348,8 @@ end
 
 Write `sol` to a new Zarr store at `path`: its geometry, each component's
 parameters as a labeled array (with the component's term, segmentation, feed
-tying and prior as attributes), its name, its diagnostics `info` and the
-specification text `spec`. [`load_solution`](@ref) rebuilds it.
+tying and prior as attributes) and its diagnostics `info`.
+[`load_solution`](@ref) rebuilds it.
 
 The second form writes a collection of solutions, such as the per-unit fits
 [`mapsets`](@ref Gustavo.mapsets) returns, one group per entry in order, each key stored with
@@ -390,7 +390,6 @@ end
 
 function _solution_attrs(sol::CalibrationSolution, toplevel::Bool)
     attrs = Dict{String, Any}(
-        "name" => String(sol.name), "spec" => sol.spec,
         "components" => _strings(map(_label, sol.components)),
     )
     toplevel && (attrs["gustavo_solution_format"] = _STORE_FORMAT)
@@ -443,7 +442,6 @@ function _read_solution(root)
         ComponentFit(Tuple(Symbol.(g.attrs["path"])), _decode(g.attrs["component"]), _read_dimarray(g))
     end
     return CalibrationSolution(
-        _read_geometry(root.groups["geometry"]), Symbol(root.attrs["name"]), components,
-        _read_node(root.groups["info"]); spec = root.attrs["spec"],
+        _read_geometry(root.groups["geometry"]), components, _read_node(root.groups["info"]),
     )
 end

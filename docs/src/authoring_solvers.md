@@ -21,7 +21,6 @@ An `AbstractSolver` subtype implements [`solve`](@ref) and some of these hooks:
 | Hook | Answers | Default |
 |:-----|:--------|:--------|
 | [`model_components`](@ref) | what gain model does this solver solve? | no components |
-| [`solution_name`](@ref) | the name of the solver's solution (`sol[:name]`) | `:nothing` |
 | [`solver_gauge`](@ref) | the gauge that fixes the solver's undetermined station values | `nothing` |
 | [`solve`](@ref) | fill θ; return diagnostics | required |
 | [`supports_antenna_heterogeneity`](@ref) | can the solver loop over ragged station blocks? | `false` |
@@ -67,7 +66,6 @@ Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge} <: AbstractSolver
     model::M = Fring.default_adhoc_model()
     gauge::G = ZeroSumPhase()
 end
-solution_name(::Adhoc) = :adhoc
 ```
 
 `model_components` returns that model after vetting it against the solver,

@@ -83,7 +83,6 @@ _pc_delays(sol) = parent(only(sol[:phase, :phasecal_delay].components).params)
         end
         @test _pc_flat(ps) > 1
         sol = fit(PhaseCal(), ps)
-        @test sol.name == :phasecal
         @test _pc_flat(_precal(sol, ps)) < 1.0e-6
         @test isempty(sol.info.untoned_station)
     end
