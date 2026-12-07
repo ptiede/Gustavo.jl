@@ -3,17 +3,6 @@
 # A correction modifies the layers of the Measurement Set it is handed and
 # returns it, as an `f!` function does.
 
-function _check_corrected(x, ms, got)
-    got === ms || throw(
-        ArgumentError(
-            "a correction modifies the Measurement Set it is handed and returns it; " *
-                "$(nameof(typeof(x))) returned " *
-                (got isa XRadio.MeasurementSet ? "a different MeasurementSet" : "a $(nameof(typeof(got)))")
-        )
-    )
-    return got
-end
-
 _one_member(ms::XRadio.MeasurementSet) =
     XRadio.ProcessingSet(OrderedDict{Symbol, XRadio.MeasurementSet}(:ms => ms))
 

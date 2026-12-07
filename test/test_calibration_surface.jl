@@ -1,4 +1,4 @@
-# The calibration surface: `fit`, `calibrate` and its `post`, gauges, the
+# The calibration surface: `fit`, `calibrate`, gauges, the
 # specification record, defaults.
 # Reuses `_build_fringe_ps` and the CAL/FP aliases from test_pipeline.jl
 # (included earlier in runtests.jl).
@@ -17,15 +17,6 @@
         @test collect(keys(out)) == collect(keys(ps))
     end
 
-    @testset "calibrate's post runs on each corrected Measurement Set" begin
-        ps, _ = _build_fringe_ps(nspw = 3, nchan = 4)
-        gauge = PinAntenna(1)
-        sol = _fringe_fit(ps, FringeClosure(; gauge))
-        seen = Threads.Atomic{Int}(0)
-        calibrate(sol, ps; post = ms -> (Threads.atomic_add!(seen, 1); ms))
-        @test seen[] == length(ps)
-    end
-
     @testset "gauge by antenna code" begin
         ps, _ = _build_fringe_ps()    # antennas named A1..A4
         names = CAL.DataGeometry(ps).antennas
@@ -34,7 +25,7 @@
         @test resolve_gauge(PinAntenna(:A4), names).refs == [4]
         # A ranked list resolves entry by entry, keeping order.
         @test resolve_gauge(PinAntenna(["A4", 1]), names).refs == [4, 1]
-        @test_throws ErrorException resolve_gauge(PinAntenna("ZZ"), names)
+        @test_throws ArgumentError resolve_gauge(PinAntenna("ZZ"), names)
         # End-to-end (new engine): code "A1" resolves to index 1 → identical solve.
         by_code = _fringe_fit(ps, FringeClosure(; gauge = PinAntenna("A1")))
         by_idx = _fringe_fit(ps, FringeClosure(; gauge = PinAntenna(1)))

@@ -7,7 +7,6 @@
 
 const CALc = Gustavo.Calibration
 
-_halve_weights(ms) = (parent(ms[:weight]) ./= 2; ms)
 
 # A solution over `geom` with a per-(scan, window) phase and a per-channel
 # amplitude, each per feed, set to seeded random values.
@@ -247,17 +246,6 @@ end
         @test_throws "is not in the solution, which covers" Gustavo._flag_unconstrained!(
             ms, win, renamed, Gustavo._solution_flag_sets(sol),
         )
-    end
-
-    @testset "post runs on each corrected Measurement Set" begin
-        out = calibrate(sol, ps; post = _halve_weights, apply_flags = false)
-        ref = calibrate(sol, ps; apply_flags = false)
-        @test all(parent(out[k][:weight]) == parent(ref[k][:weight]) ./ 2 for k in keys(ps))
-    end
-
-    @testset "post returns the Measurement Set it modified" begin
-        @test_throws "returned a different MeasurementSet" calibrate(sol, ps; post = deepcopy)
-        @test_throws "returned a Nothing" calibrate(sol, ps; post = m -> nothing)
     end
 
     @testset "leaves its input as it was" begin

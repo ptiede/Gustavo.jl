@@ -1,10 +1,10 @@
 # ── Verbs: fit / calibrate ───────────────────────────────────────────────────
 #
 #     sol = fit(solver, ps)                        # solve
-#     calibrate!(sol, ps; post)                    # apply in place
+#     calibrate!(sol, ps)                          # apply in place
 #
 # `fit` runs a solver's `solve` on the data. `calibrate!` divides each
-# Measurement Set by the solution's gains, then applies its flags and `post`.
+# Measurement Set by the solution's gains, then applies its flags.
 
 # A solve's parallelism is across scan groups and, within a group, across
 # baselines; each task's WLS/QR solve is small. Multithreaded BLAS underneath
@@ -68,8 +68,7 @@ calibrate(
 
 """
     calibrate!(sol::CalibrationSolution, ps::ProcessingSet;
-               flag_bad = true, apply_flags = true, post = identity,
-               exec = ExecutionConfig()) -> ps
+               flag_bad = true, apply_flags = true, exec = ExecutionConfig()) -> ps
     calibrate!(sol::CalibrationSolution, ms::MeasurementSet;
                flag_bad = true, apply_flags = true, exec = ExecutionConfig()) -> ms
 
@@ -77,8 +76,7 @@ Apply a fitted solution, or any selection of one (`sol[:phase]`,
 `sol[:phase, :mbd]`, `filter(pred, sol)`), to the data in place: each
 Measurement Set has the gains of the components `sol` holds divided out
 (`V → V / (g_a·conj(g_b))`, `w → w·|g_a g_b|²`), then the flags `sol`
-records and `post` applied. `post` modifies the Measurement Set it is handed
-and returns it. To keep the data, use [`calibrate`](@ref); `copy` and `read` of
+records applied. To keep the data, use [`calibrate`](@ref); `copy` and `read` of
 in-memory data share its arrays.
 
 ```julia
@@ -119,8 +117,7 @@ progress callback; a single Measurement Set uses only its `inner_executor`.
 """
 function calibrate!(
         sol::CalibrationSolution, ps::XRadio.ProcessingSet;
-        flag_bad::Bool = true, apply_flags::Bool = true, post = identity,
-        exec::ExecutionConfig = ExecutionConfig(),
+        flag_bad::Bool = true, apply_flags::Bool = true, exec::ExecutionConfig = ExecutionConfig(),
     )
     app = Calibration._applied(sol)
     flagged = apply_flags ? _solution_flag_sets(sol) : nothing
@@ -128,7 +125,6 @@ function calibrate!(
     members = collect(values(ps))
     _map_groups(members, zeros(Int, length(members)), exec; stage = :output) do ms
         _apply_solution!(ms, app, geom, flagged; flag_bad, apply_flags, executor = inner_executor(exec))
-        _check_corrected(post, ms, post(ms))
     end
     return ps
 end

@@ -259,15 +259,6 @@ end
         @test all(splat(same), zip(Vr, Vf))
         @test all(splat(same), zip(Wr, Wf))
     end
-
-    # `post` runs on each corrected member: the same as applying it to every
-    # member of the corrected set.
-    halve(ms) = (parent(ms[:weight]) ./= 2; ms)
-    out_post = calibrate!(last(sols_ref), _calibrate_chain(sols_ref[1:(end - 1)], ps); post = halve)
-    for (k, ms) in pairs(out_fused)
-        @test parent(out_post[k][:weight]) == parent(ms[:weight]) ./ 2
-        @test isequal(parent(out_post[k][:visibility]), parent(ms[:visibility]))
-    end
 end
 
 @testset "Residual accumulation is a plain weighted mean of pre-corrected data" begin

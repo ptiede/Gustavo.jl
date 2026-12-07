@@ -202,9 +202,11 @@ end
 # and a dynamic dispatch on a function the station solve calls per component.
 _gauge_refs(r::Integer) = (r,)
 _gauge_refs(r::AbstractVector{<:Integer}) = r
-_gauge_refs(r) = error(
-    "gauge references must be resolved to antenna indices before use; got $(typeof(r)). " *
-        "Call `resolve_gauge(gauge, ant_names)` first.",
+_gauge_refs(r) = throw(
+    ArgumentError(
+        "gauge references must be resolved to antenna indices before use; got $(typeof(r)). " *
+            "Call `resolve_gauge(gauge, ant_names)` first.",
+    ),
 )
 
 function gauge_constraint(g::PinAntenna, f::GaugeFreedom)
@@ -229,9 +231,9 @@ resolve_gauge(g::AbstractGauge, ant_names) = g
 
 function resolve_gauge(g::PinAntenna, ant_names)
     refs = g.refs isa Union{Integer, AbstractString, Symbol} ? (g.refs,) : g.refs
-    isempty(refs) && error("PinAntenna: no references given.")
+    isempty(refs) && throw(ArgumentError("PinAntenna: no references given."))
     out = Int[i for i in (_antenna_index(r, ant_names) for r in refs) if !isnothing(i)]
-    isempty(out) && error("PinAntenna: none of the references $(collect(refs)) is in antenna table $(ant_names).")
+    isempty(out) && throw(ArgumentError("PinAntenna: none of the references $(collect(refs)) is in antenna table $(ant_names)."))
     return PinAntenna(out)
 end
 

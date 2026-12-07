@@ -93,25 +93,31 @@ reads back as 0, indistinguishable from a solved zero. Mask it with
 function fringe_antenna_solutions(sol::CalibrationSolution)
     _fringe_info(sol)
     groups = Calibration._applied(sol).groups
-    length(groups) == 1 || error(
-        "fringe_antenna_solutions: the fringe components differ across antennas; decode each " *
-            "antenna set's components from their `params` instead"
+    length(groups) == 1 || throw(
+        ArgumentError(
+            "fringe_antenna_solutions: the fringe components differ across antennas; decode each " *
+                "antenna set's components from their `params` instead"
+        )
     )
     (; model, layout, θ) = only(groups)
     nant = layout.nant
     comps = filter(c -> c[2] !== :phase, fringe_stage_components(model, layout))
-    all(c -> c[1].shape.Frequency == 1, comps) || error(
-        "fringe_antenna_solutions: a delay or rate component takes a value per frequency " *
-            "segment; decode it from its `params` instead"
+    all(c -> c[1].shape.Frequency == 1, comps) || throw(
+        ArgumentError(
+            "fringe_antenna_solutions: a delay or rate component takes a value per frequency " *
+                "segment; decode it from its `params` instead"
+        )
     )
     refplan = _perscan_delay_plan(model, layout)
-    refplan === nothing &&
-        error("fringe_antenna_solutions: model has no per-scan (feed-common) delay component")
+    isnothing(refplan) &&
+        throw(ArgumentError("fringe_antenna_solutions: model has no per-scan (feed-common) delay component"))
     nscan = refplan.shape.Ti                                # PerScan ⇒ ntseg == #scan groups
     names = sol.geom.scan_names
-    length(names) == nscan || error(
-        "fringe_antenna_solutions: the solution's geometry names $(length(names)) scans for " *
-            "$nscan scan segments"
+    length(names) == nscan || throw(
+        DimensionMismatch(
+            "fringe_antenna_solutions: the solution's geometry names $(length(names)) scans for " *
+                "$nscan scan segments"
+        )
     )
     # First time index landing in each scan segment — used to look up every plan's
     # own segment id for this scan (a `GlobalTime` inter-feed plan maps them all to 1, a

@@ -1,6 +1,10 @@
 """
-FRING
-Only the best chicken in the world. We sell nothing else and live on pure vibes
+    Gustavo
+
+VLBI fringe fitting and station-gain calibration. Data are MSv4: an XRadio.jl
+`ProcessingSet` of `MeasurementSet`s, each holding one spectral window. Gustavo
+fits calibration models to them with [`fit`](@ref) and applies the solutions with
+[`calibrate!`](@ref) or [`calibrate`](@ref).
 """
 module Gustavo
 
