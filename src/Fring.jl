@@ -110,7 +110,7 @@ export FringeSearch, baseline_fringe_search, fringe_plane
 export AbstractSearchAlgorithm, FullGrid, HierarchicalMBD
 export FringeSearchMap, FringeDelay, FringeRate, baseline_fringe_map, fringe_search_map, fringe_pfa, fringe_snr_cut
 export Stationization, antenna_closure_residuals
-export AbstractRobustLoss, LeastSquares, SoftL1, Huber, Cauchy, OutlierMixture
+export AbstractRobustLoss, LeastSquares, SoftL1, OutlierMixture
 export solve_adhoc, default_adhoc_model, default_adhoc_phase_prior, default_adhoc_logamp_prior
 export JointSmoother
 export TrackStatus, TrackNoData, TrackSolved, TrackFlat

@@ -147,10 +147,10 @@ end
 
 @testset "Stationize: the solve runs in the options' element type" begin
     @test FR.Stationization() isa FR.Stationization{Float64, FR.LeastSquares}
-    o32 = FR.Stationization(eltype = Float32, pfa_max = 1.0e-2, loss = FR.Huber())
-    @test o32 isa FR.Stationization{Float32, FR.Huber}
+    o32 = FR.Stationization(eltype = Float32, pfa_max = 1.0e-2, loss = FR.SoftL1())
+    @test o32 isa FR.Stationization{Float32, FR.SoftL1}
     @test o32.pfa_max === 1.0f-2
-    @test o32 == FR.Stationization{Float32}(pfa_max = 1.0e-2, loss = FR.Huber())
+    @test o32 == FR.Stationization{Float32}(pfa_max = 1.0e-2, loss = FR.SoftL1())
 
     rng = MersenneTwister(0x5712)
     nant = 5
@@ -632,18 +632,6 @@ end
         # the graph stays connected and no feed splits off.
         @test all(rob.covered)
         @test rob.ncomp == 1
-    end
-
-    @testset "Cauchy suppresses a far outlier harder than SoftL1" begin
-        s = poisoned_scan(5)
-        errs = map((FR.SoftL1(), FR.Huber(), FR.Cauchy())) do loss
-            sol = stationize(
-                s.D, s.bl, s.pols, 5; gauge = PinAntenna(1), opts = FR.Stationization(; loss),
-            )
-            derr(sol, s, 1, 5)
-        end
-        @test all(<(10), errs)
-        @test errs[3] < errs[1]                       # Cauchy redescends; SoftL1 does not
     end
 
     @testset "the effective threshold does not depend on the system size" begin
