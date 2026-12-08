@@ -48,7 +48,7 @@ GustavoMakieExt = "Makie"
 [compat]
 AstroLib = "0.4"
 Dates = "1"
-DensityInterface = "0.4"
+DensityInterface = "0.4, 1.0"
 DifferentiationInterface = "0.7.22"
 DimensionalData = "0.30"
 DiskArrays = "0.4"
