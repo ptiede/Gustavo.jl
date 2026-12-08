@@ -23,7 +23,7 @@ How the delay search lays out its FFT grid. Built-ins: [`FullGrid`](@ref) and
 
 A custom algorithm subtypes this and defines
 
-    Gustavo.Fring._mbd_axes(alg, freqs, fax, tax, rates, opts, ::Type{C}) -> mbd_axes or nothing
+    Gustavo.Fring.mbd_axes(alg, freqs, fax, tax, rates, opts, ::Type{C}) -> band geometry or nothing
 
 returning `nothing` to run the single full-grid FFT, or the hierarchical band
 geometry to run the two-stage search. `C` is the search's compute type (the
@@ -915,16 +915,16 @@ _with_oversample(s::FringeSearch, oversample::Int) = FringeSearch(;
 # full-grid FFT. The extension point for a custom `AbstractSearchAlgorithm`:
 # dispatch is on the algorithm alone, so the remaining arguments stay
 # unannotated and an out-of-package method is unambiguously more specific.
-_mbd_axes(alg::AbstractSearchAlgorithm, freqs, fax, tax, rates, opts, ::Type{C}) where {C} =
+mbd_axes(alg::AbstractSearchAlgorithm, freqs, fax, tax, rates, opts, ::Type{C}) where {C} =
     throw(
     ArgumentError(
-        "FringeSearch: $(typeof(alg)) defines no `Gustavo.Fring._mbd_axes` method"
+        "FringeSearch: $(typeof(alg)) defines no `Gustavo.Fring.mbd_axes` method"
     )
 )
 
-_mbd_axes(::FullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
+mbd_axes(::FullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
 
-function _mbd_axes(::HierarchicalMBD, freqs, fax, tax, rates, opts, ::Type{C}) where {C}
+function mbd_axes(::HierarchicalMBD, freqs, fax, tax, rates, opts, ::Type{C}) where {C}
     mbd = _hierarchical_axes(freqs, fax, tax, rates, opts, C)
     mbd isa AbstractString && throw(
         ArgumentError("HierarchicalMBD cannot search this scan: $mbd. Use FullGrid() or algorithm = :auto.")
@@ -943,7 +943,7 @@ end
 # `:auto` runs the full grid wherever the hierarchical search cannot run.
 function _maybe_mbd_axes(freqs::AbstractVector, fax::_Axis, tax::_Axis, rates::AbstractVector, opts::FringeSearch, ::Type{C}) where {C}
     alg = _resolve_algorithm(opts.algorithm, freqs, fax)
-    (opts.algorithm === :auto && alg isa HierarchicalMBD) || return _mbd_axes(alg, freqs, fax, tax, rates, opts, C)
+    (opts.algorithm === :auto && alg isa HierarchicalMBD) || return mbd_axes(alg, freqs, fax, tax, rates, opts, C)
     mbd = _hierarchical_axes(freqs, fax, tax, rates, opts, C)
     return mbd isa AbstractString ? nothing : mbd
 end

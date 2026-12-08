@@ -50,8 +50,8 @@ include("data/autocorrelations.jl")
 
 include("Calibration.jl")
 using .Calibration
-# Solvers add methods to `model_components`.
-import .Calibration: model_components
+# Solvers add methods to `solver_model`.
+import .Calibration: solver_model
 
 include("Fring.jl")
 using .Fring
@@ -62,7 +62,7 @@ export Calibration, Fring
 # Axis names for every array Gustavo stores or returns, so scripts can index
 # and slice them without reaching into XRadio or `DimensionalData`.
 # `Ti` is DimensionalData's own dim, re-exported here for the same reason.
-export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, Scan, AntennaPair, FeedPair, SpectralWindow
+export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, FeedNode, Scan, AntennaPair, FeedPair, SpectralWindow
 # UVFITS entry: the reader and writer of a `ProcessingSet`.
 export load_uvfits, write_uvfits
 export GUSTAVO_VISIBILITY_SCHEMA, feed_pairs
@@ -77,8 +77,7 @@ export FringeSearch, FringeClosure, Stationization, OutlierMixture, default_frin
 export GainComponent, GainModel, with_antenna
 export AbstractPrior, IIDPrior, RandomWalkPrior, OUPrior, CARMAPrior, RealRoot, ComplexRoots
 export antenna_components, component_label
-export AbstractGainTerm, ConstantTerm, Delay, Dispersion, Rate, Polynomial,
-    PolynomialFreq, PolynomialTime
+export AbstractGainTerm, ConstantTerm, Delay, Dispersion, Rate, Polynomial
 export AbstractFeedTying, PerFeed, SharedFeeds, SingleFeed, ExceptFeed
 export AbstractTimeSegmentation, GlobalTime, PerScan, PerIntegration, TimeBlocks,
     InstrumentScans
@@ -88,7 +87,7 @@ export AbstractFrequencySegmentation, GlobalFrequency, PerSpectralWindow,
 export fit
 export AbstractSolver, ExecutionConfig, ProgressLogger, mapsets, write!
 export outer_executor, inner_executor
-export each_group, model_components, solver_gauge
+export each_group, solver_model, solver_gauge
 export supports_antenna_heterogeneity
 export scale_weights!, weight_scales, normalize_by_autocorrelations!
 export signal_information, flag_low_signal!

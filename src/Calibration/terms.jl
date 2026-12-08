@@ -63,8 +63,8 @@ struct Rate <: AbstractGainTerm end
 
 Polynomial in a segment-scaled coordinate: Σ_{d=1}^{degree} `coeffs`[d] · x^d, where
 `axis` is the dimension it reads — `Frequency` or `Ti`. The axis is a type
-parameter because it must be known statically. Use the constructor functions
-[`PolynomialFreq`](@ref) / [`PolynomialTime`](@ref).
+parameter because it must be known statically: `Polynomial{Frequency}(3)`,
+`Polynomial{Ti}(2)`.
 """
 struct Polynomial{A} <: AbstractGainTerm
     degree::Int
@@ -75,22 +75,6 @@ struct Polynomial{A} <: AbstractGainTerm
         return new{A}(Int(degree))
     end
 end
-
-"""
-    PolynomialFreq(degree) -> Polynomial{Frequency}
-
-Polynomial in a segment-scaled frequency coordinate. Dispatch on `Polynomial`
-(or `Polynomial{Frequency}`); this is a function, not a type.
-"""
-PolynomialFreq(degree::Integer) = Polynomial{Frequency}(degree)
-
-"""
-    PolynomialTime(degree) -> Polynomial{Ti}
-
-Polynomial in a segment-scaled time coordinate. Dispatch on `Polynomial` (or
-`Polynomial{Ti}`); this is a function, not a type.
-"""
-PolynomialTime(degree::Integer) = Polynomial{Ti}(degree)
 
 # ── Coordinate axes ──────────────────────────────────────────────────────────
 const TERM_AXES = (Frequency, Ti)

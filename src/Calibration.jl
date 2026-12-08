@@ -64,7 +64,7 @@ export resolve, segment_ranges, fringe_freq_groups
 
 # Terms
 export AbstractGainTerm
-export ConstantTerm, Delay, Dispersion, Rate, Polynomial, PolynomialFreq, PolynomialTime
+export ConstantTerm, Delay, Dispersion, Rate, Polynomial
 # The term-authoring interface: the hooks a new `AbstractGainTerm` implements.
 export term_axes, param_shapes, term_eval
 export freq_coordinate, time_coordinate, freq_coord_state, time_coord_state
@@ -73,7 +73,7 @@ export freq_coordinate, time_coordinate, freq_coord_state, time_coord_state
 export GainComponent, GainModel, with_antenna
 export AbstractPrior, IIDPrior, RandomWalkPrior, OUPrior, CARMAPrior, RealRoot, ComplexRoots, resolve_prior, is_fixed_hyper
 export AbstractFeedTying, PerFeed, SharedFeeds, SingleFeed, ExceptFeed
-export phase_components, logamp_components, model_components
+export phase_components, logamp_components, solver_model
 export antenna_components
 export validate_gain_model, component_label
 

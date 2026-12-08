@@ -20,7 +20,7 @@ An `AbstractSolver` subtype implements [`solve`](@ref) and some of these hooks:
 
 | Hook | Answers | Default |
 |:-----|:--------|:--------|
-| [`model_components`](@ref) | what gain model does this solver solve? | no components |
+| [`solver_model`](@ref) | what gain model does this solver solve? | no components |
 | [`solver_gauge`](@ref) | the gauge that fixes the solver's undetermined station values | `nothing` |
 | [`solve`](@ref) | fill θ; return diagnostics | required |
 | [`supports_antenna_heterogeneity`](@ref) | can the solver loop over ragged station blocks? | `false` |
@@ -39,7 +39,7 @@ The execution model behind them:
   of the returned gauge against the run's antenna table and hands the result to
   `solve` as `ctx.gauge`. A solver without a `solver_gauge` method has none:
   `ctx.gauge` is `nothing`.
-- **Each solver solves its own private θ.** `model_components(solver, spec)`
+- **Each solver solves its own private θ.** `solver_model(solver, spec)`
   compiles to a per-solver parameter layout; no solver's θ block is shared with
   or visible to another fit's. Gains compose multiplicatively across fits,
   so a solver needing "the same" column as an earlier fit compiles its own
@@ -68,7 +68,7 @@ Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge} <: AbstractSolver
 end
 ```
 
-`model_components` returns that model after vetting it against the solver,
+`solver_model` returns that model after vetting it against the solver,
 before any data is read: every component must pass
 [`can_fit`](@ref Gustavo.Fring.can_fit) for the solver, and the whole tree
 must pass [`validate_model`](@ref Gustavo.Fring.validate_model). A rejected
@@ -79,7 +79,7 @@ block at zero:
 Fring.can_fit(::Adhoc, tc, geom) = Fring._fits_adhoc_track(tc)
 Fring.validate_model(::Adhoc, model) = Fring._validate_adhoc_model(model)
 
-model_components(s::Adhoc, spec) = _vet_model(
+solver_model(s::Adhoc, spec) = _vet_model(
     s, s.model,
     "`Adhoc` fits a phase and an optional logamp `GainComponent(ConstantTerm(); Ti = PerIntegration(), " *
         "Frequency = GlobalFrequency(), Feed = SharedFeeds() or PerFeed(), prior = " *

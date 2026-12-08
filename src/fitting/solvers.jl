@@ -145,7 +145,7 @@ function _antenna_variants(m::Calibration.GainModel)
     return vars
 end
 
-model_components(s::Bandpass, spec) = _vet_model(
+solver_model(s::Bandpass, spec) = _vet_model(
     s.smoother, s.model,
     "`JointSmoother` fits components of any term with `Ti = <PerScan, GlobalTime, " *
         "InstrumentScans or TimeBlocks>` — a time segmentation whose segments are whole " *
@@ -159,7 +159,7 @@ supports_antenna_heterogeneity(::Bandpass) = true
 Fring.can_fit(::Adhoc, tc, geom) = Fring._fits_adhoc_track(tc)
 Fring.validate_model(::Adhoc, model) = Fring._validate_adhoc_model(model)
 
-model_components(s::Adhoc, spec) = _vet_model(
+solver_model(s::Adhoc, spec) = _vet_model(
     s, s.model,
     "`Adhoc` fits a phase and an optional logamp `GainComponent(ConstantTerm(); Ti = PerIntegration(), " *
         "Frequency = GlobalFrequency(), Feed = SharedFeeds() or PerFeed(), prior = " *

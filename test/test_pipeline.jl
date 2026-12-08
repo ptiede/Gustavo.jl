@@ -191,7 +191,7 @@ end
 
     # Adhoc's default carries the same tie: its compiled component is the
     # feed-common adhoc form.
-    t = Gustavo.model_components(Adhoc(; gauge = PinAntenna(1)), nothing)
+    t = Gustavo.solver_model(Adhoc(; gauge = PinAntenna(1)), nothing)
     @test t.phase.adhoc.Feed isa CAL.SharedFeeds
     @test t.logamp.adhoc.Feed isa CAL.SharedFeeds
 end
@@ -202,21 +202,21 @@ end
 
     # Compile-time vetting: the stage cannot address a single-feed tying...
     pf = default_adhoc_model(feed = CAL.PerFeed())
-    @test_throws "cannot fit the component" Gustavo.model_components(
+    @test_throws "cannot fit the component" Gustavo.solver_model(
         Adhoc(; model = default_adhoc_model(feed = CAL.SingleFeed(2)), gauge),
         nothing,
     )
     # ...and the stage solves exactly one phase component and at most one logamp.
     two = GainModel(; phase = (; a = pf.phase.adhoc, b = pf.phase.adhoc))
-    @test_throws "is not identifiable" Gustavo.model_components(
+    @test_throws "is not identifiable" Gustavo.solver_model(
         Adhoc(; model = two, gauge), nothing,
     )
     # ...and a state-space prior along time needs a proper start.
-    @test_throws "cannot fit the component" Gustavo.model_components(
+    @test_throws "cannot fit the component" Gustavo.solver_model(
         Adhoc(; model = default_adhoc_model(; phase = RandomWalkPrior(; σ = 0.1)), gauge), nothing,
     )
     la = GainModel(; phase = pf.phase, logamp = (; a = pf.logamp.adhoc, b = pf.logamp.adhoc))
-    @test_throws "at most one per-integration logamp component" Gustavo.model_components(
+    @test_throws "at most one per-integration logamp component" Gustavo.solver_model(
         Adhoc(; model = la, gauge), nothing,
     )
 

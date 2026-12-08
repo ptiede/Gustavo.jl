@@ -10,19 +10,19 @@
 
 A solve of one gain model (bandpass estimation, adhoc phasing, …) that reads
 the data itself. A solver declares its model components
-with [`model_components`](@ref) and fits them in [`solve`](@ref), reading the
+with [`solver_model`](@ref) and fits them in [`solve`](@ref), reading the
 data with [`each_group`](@ref).
 """
 abstract type AbstractSolver end
 
 """
-    model_components(solver::AbstractSolver, spec) -> GainModel
+    solver_model(solver::AbstractSolver, spec) -> GainModel
 
 The [`GainModel`](@ref) `solver` solves. `spec = (; geom)` carries the data
 geometry (with the run's `antennas`) the solver may consult (e.g. to resolve an
 `:auto` option). Default: no components.
 """
-model_components(solver::AbstractSolver, spec) = GainModel()
+solver_model(solver::AbstractSolver, spec) = GainModel()
 
 """
     supports_antenna_heterogeneity(solver::AbstractSolver) -> Bool

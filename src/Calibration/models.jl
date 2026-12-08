@@ -245,7 +245,7 @@ left out keeps the station's current group: its existing entry's, or else the
 base's.
 
 ```julia
-with_antenna(m, "AA"; phase = (; bandpass = GainComponent(PolynomialFreq(3); Ti = GlobalTime())))
+with_antenna(m, "AA"; phase = (; bandpass = GainComponent(Polynomial{Frequency}(3); Ti = GlobalTime())))
 ```
 """
 function with_antenna(m::GainModel, antenna; kw...)
@@ -288,7 +288,7 @@ _leaf_paths(::Any, prefix::Tuple = ()) = Tuple[prefix]
 phase_components(m::GainModel) = _flatten_components(m.phase)
 logamp_components(m::GainModel) = _flatten_components(m.logamp)
 
-function model_components end
+function solver_model end
 
 # ── Per-component / per-model time-segmentation queries ─────────────────────────
 # Used by solvers to route global-time vs per-scan components.
@@ -354,8 +354,7 @@ _call_string(x) = string(
     nameof(typeof(x)), "(",
     join((repr(getfield(x, i)) for i in 1:nfields(x)), ", "), ")",
 )
-_call_string(t::Polynomial{Frequency}) = "PolynomialFreq($(t.degree))"
-_call_string(t::Polynomial{Ti}) = "PolynomialTime($(t.degree))"
+_call_string(t::Polynomial{A}) where {A} = "Polynomial{$(nameof(A))}($(t.degree))"
 
 """
     component_label(e::GainComponent) -> String

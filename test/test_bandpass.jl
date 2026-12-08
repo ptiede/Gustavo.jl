@@ -258,8 +258,8 @@ end
             phase = (; bandpass = _bpc(CAL.ChannelBlocks(1))),
             logamp = (; bandpass = _bpc(CAL.ChannelBlocks(2))),
         )
-        @test model_components(Bandpass(; model = mixed, gauge = PinAntenna(1)), nothing) isa CAL.GainModel
-        pair(; kw...) = model_components(Bandpass(; model = GainModel(; phase = (; kw...)), gauge = PinAntenna(1)), nothing)
+        @test solver_model(Bandpass(; model = mixed, gauge = PinAntenna(1)), nothing) isa CAL.GainModel
+        pair(; kw...) = solver_model(Bandpass(; model = GainModel(; phase = (; kw...)), gauge = PinAntenna(1)), nothing)
         # Every fitted component takes a prior, and `can_fit` rejects one
         # without, naming the component.
         @test_throws "cannot fit the component" pair(; bandpass = _bpc(CAL.ChannelBlocks(1); prior = nothing))
@@ -289,7 +289,7 @@ end
             _bandpass_model(), "A1";
             phase = (; bandpass = _bpc(CAL.ChannelBlocks(1); prior = nothing)),
         )
-        @test_throws "antenna :A1 entry" model_components(
+        @test_throws "antenna :A1 entry" solver_model(
             Bandpass(; model = bad_entry, gauge = PinAntenna(1)), nothing,
         )
 
@@ -301,7 +301,7 @@ end
             phase = (; bandpass = _bpc(CAL.ChannelBlocks(2))),
             logamp = (; bandpass = _bpc(CAL.ChannelBlocks(2))),
         )
-        @test model_components(Bandpass(; model = het, gauge = PinAntenna(1)), nothing) isa CAL.GainModel
+        @test solver_model(Bandpass(; model = het, gauge = PinAntenna(1)), nothing) isa CAL.GainModel
         @test fit(Bandpass(; model = het, gauge = PinAntenna(1)), ps) isa CAL.CalibrationSolution
     end
 

@@ -345,7 +345,7 @@ end
         # A polynomial-in-frequency phase is a legitimate gain term that the
         # matched filter has no observable for: its θ block would stay at zero
         # while the solution looked fitted.
-        poly = CAL.GainComponent(CAL.PolynomialFreq(2); Ti = CAL.PerScan(), Feed = CAL.SharedFeeds())
+        poly = CAL.GainComponent(CAL.Polynomial{Frequency}(2); Ti = CAL.PerScan(), Feed = CAL.SharedFeeds())
         @test_throws "FringeClosure cannot fit the component" _fringe_fit(
             ps, FringeClosure(; model = merge(default_fringe_model(); phase = (; poly)), gauge = PinAntenna(1)),
         )

@@ -35,7 +35,7 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
     gauge = PinAntenna(1)
     @testset "solver protocol defaults" begin
         s = _ProtoProbe()
-        @test Gustavo.model_components(s, nothing) == GainModel()
+        @test Gustavo.solver_model(s, nothing) == GainModel()
         ps, _ = _build_fringe_ps()
         @test_throws "does not define `Gustavo.solve(::_ProtoProbe, ctx)`" fit(
             _ProtoProbe(), ps,
@@ -252,6 +252,6 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
         @test back.prior.Ti.init == rw.init && back.prior.Ti.σ == rw.σ
         @test back.prior.Frequency == c.prior.Frequency
         @test (back.term, back.Ti, back.Frequency, back.Feed) == (c.term, c.Ti, c.Frequency, c.Feed)
-        @test CAL._decode(CAL._encode_checked(PolynomialFreq(3), "p")) === PolynomialFreq(3)
+        @test CAL._decode(CAL._encode_checked(CAL.Polynomial{Frequency}(3), "p")) === CAL.Polynomial{Frequency}(3)
     end
 end

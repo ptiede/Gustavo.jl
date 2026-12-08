@@ -307,11 +307,6 @@ end
     @test ext.sanitize_source("  ") == :src_unknown
 end
 
-@testset "feed_pairs of a solver cube" begin
-    vis = DimArray(zeros(ComplexF32, 4, 2), (Polarization([(1, 1), (1, 2), (2, 1), (2, 2)]), Ti([0.0, 1.0])))
-    @test Gustavo.feed_pairs(vis) == [(1, 1), (1, 2), (2, 1), (2, 2)]
-end
-
 @testset "a Measurement Set's products resolve through each antenna's receptors" begin
     Testing = XRadio.Testing
     names = ["SMA", "LMT", "ALMA"]

@@ -52,7 +52,7 @@ Base.@kwdef struct PhaseCal{T <: Union{PerScan, PerIntegration}, D <: Union{Glob
 end
 PhaseCal(time, delay_time) = PhaseCal{typeof(time), typeof(delay_time)}(time, delay_time)
 
-model_components(s::PhaseCal, spec) = GainModel(;
+solver_model(s::PhaseCal, spec) = GainModel(;
     phase = (;
         phasecal = GainComponent(ConstantTerm(); Ti = s.time, Frequency = PerSpectralWindow(), Feed = PerFeed()),
         phasecal_delay = GainComponent(Delay(); Ti = s.delay_time, Frequency = PerSpectralWindow(), Feed = PerFeed()),

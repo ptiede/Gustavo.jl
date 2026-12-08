@@ -524,7 +524,7 @@ end
 # An algorithm defined OUTSIDE the package — the only thing that proves
 # `AbstractSearchAlgorithm` is a real extension point rather than a declared one.
 struct _ProbeFullGrid <: FR.AbstractSearchAlgorithm end
-FR._mbd_axes(::_ProbeFullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
+FR.mbd_axes(::_ProbeFullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
 
 # Subtypes the seam but implements nothing.
 struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
@@ -588,9 +588,9 @@ struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
         @test d.snr ≈ d_up.snr
     end
 
-    # No silent fallback: an algorithm with no `_mbd_axes` method is an error,
+    # No silent fallback: an algorithm with no `mbd_axes` method is an error,
     # not a quiet switch to a different search.
-    @test_throws "defines no `Gustavo.Fring._mbd_axes` method" FR._search_axes(
+    @test_throws "defines no `Gustavo.Fring.mbd_axes` method" FR._search_axes(
         freqs, times, FR.FringeSearch(algorithm = _ProbeUnimplemented()), ComplexF64
     )
 

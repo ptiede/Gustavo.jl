@@ -362,16 +362,13 @@ end
     # A term names its parameters and shapes them; the count is derived, so it
     # cannot disagree with the names.
     @test CAL.param_shapes(CAL.Delay(), 7) == (delay = (),)
-    @test CAL.param_shapes(CAL.PolynomialFreq(3), 7) == (coeffs = (3,),)
+    @test CAL.param_shapes(CAL.Polynomial{Frequency}(3), 7) == (coeffs = (3,),)
 
-    # One `Polynomial` term; the axis it reads is a type parameter, and the
-    # convenience constructors are functions returning it.
-    @test CAL.PolynomialFreq(3) isa CAL.Polynomial{Frequency}
-    @test CAL.PolynomialTime(3) isa CAL.Polynomial{Ti}
-    @test CAL.term_axes(CAL.PolynomialFreq(3)) == (Frequency,)
-    @test CAL.term_axes(CAL.PolynomialTime(3)) == (Ti,)
+    # The axis a `Polynomial` reads is a type parameter.
+    @test CAL.term_axes(CAL.Polynomial{Frequency}(3)) == (Frequency,)
+    @test CAL.term_axes(CAL.Polynomial{Ti}(3)) == (Ti,)
 
-    @test_throws ArgumentError CAL.PolynomialFreq(0)
+    @test_throws ArgumentError CAL.Polynomial{Frequency}(0)
     @test_throws "axis must be one of" CAL.Polynomial{Gustavo.AntennaName}(2)
 
     # A term is handed the axes it declares, under the dimension names, and a
@@ -385,8 +382,8 @@ end
     @test CAL.nparams_per_block(CAL.ConstantTerm(), 7) == 1
     @test CAL.nparams_per_block(CAL.Delay(), 7) == 1
     @test CAL.nparams_per_block(CAL.Rate(), 7) == 1
-    @test CAL.nparams_per_block(CAL.PolynomialFreq(3), 7) == 3
-    @test CAL.nparams_per_block(CAL.PolynomialTime(2), 7) == 2
+    @test CAL.nparams_per_block(CAL.Polynomial{Frequency}(3), 7) == 3
+    @test CAL.nparams_per_block(CAL.Polynomial{Ti}(2), 7) == 2
 
     # scalar term_eval primitives: a term sees its own named parameters and the
     # coordinates `term_axes` declares, under those names.
@@ -395,16 +392,16 @@ end
     @test CAL.term_eval(CAL.Rate(), (rate = 0.3,), (Ti = 5.0,)) ≈ 2π * 0.3 * 5.0
     @test CAL.term_eval(CAL.Dispersion(), (dtec = 0.3,), (Frequency = 4.0,)) ≈ 0.3 * 4.0
     @test CAL.term_eval(
-        CAL.PolynomialFreq(3), (coeffs = [0.3, 1.5, -0.7],), (Frequency = 2.0,)
+        CAL.Polynomial{Frequency}(3), (coeffs = [0.3, 1.5, -0.7],), (Frequency = 2.0,)
     ) ≈ 0.3 * 2 + 1.5 * 4 + (-0.7) * 8
     @test CAL.term_eval(
-        CAL.PolynomialTime(3), (coeffs = [0.3, 1.5, -0.7],), (Ti = 2.0,)
+        CAL.Polynomial{Ti}(3), (coeffs = [0.3, 1.5, -0.7],), (Ti = 2.0,)
     ) ≈ 0.3 * 2 + 1.5 * 4 + (-0.7) * 8
 
     # The named parameters of a block are addressed over the block's own view.
     θ = [0.0, 0.3, 1.5, -0.7]
     @test CAL._block_params(CAL.param_shapes(CAL.Delay(), 1), view(θ, 2:2)) == (delay = 0.3,)
-    @test CAL._block_params(CAL.param_shapes(CAL.PolynomialFreq(2), 1), view(θ, 3:4)).coeffs ==
+    @test CAL._block_params(CAL.param_shapes(CAL.Polynomial{Frequency}(2), 1), view(θ, 3:4)).coeffs ==
         [1.5, -0.7]
     # Declaration order, and each name gets exactly the size it declared.
     shapes = (a = (), b = (2,), c = ())
@@ -445,8 +442,8 @@ end
     # Types whose public constructor is not `TypeName(fields...)` print their
     # public form; parameterized fields print pasteable values.
     for (x, want) in (
-            (CAL.PolynomialFreq(2), "PolynomialFreq(2)"),
-            (CAL.PolynomialTime(3), "PolynomialTime(3)"),
+            (CAL.Polynomial{Frequency}(2), "Polynomial{Frequency}(2)"),
+            (CAL.Polynomial{Ti}(3), "Polynomial{Ti}(3)"),
             (CAL.TimeBlocks(1.5), "TimeBlocks(1.5)"),
             (CAL.ChannelBlocks(4), "ChannelBlocks(4)"),
             (CAL.SingleFeed(2), "SingleFeed(2)"),
@@ -570,7 +567,7 @@ end
     model = CAL.GainModel(
         phase = (
             atmos = CAL.GainComponent(CAL.ConstantTerm(); Ti = CAL.PerScan(), Frequency = CAL.GlobalFrequency(), Feed = CAL.PerFeed()),
-            bp = CAL.GainComponent(CAL.PolynomialFreq(2); Ti = CAL.GlobalTime(), Frequency = CAL.ChannelBlocks(2), Feed = CAL.SharedFeeds()),
+            bp = CAL.GainComponent(CAL.Polynomial{Frequency}(2); Ti = CAL.GlobalTime(), Frequency = CAL.ChannelBlocks(2), Feed = CAL.SharedFeeds()),
             rl = CAL.GainComponent(CAL.ConstantTerm(); Ti = CAL.GlobalTime(), Frequency = CAL.GlobalFrequency(), Feed = CAL.SingleFeed(2)),
         ),
         logamp = (

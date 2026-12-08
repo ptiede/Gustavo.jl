@@ -270,7 +270,7 @@ end
 # is rejected before any data is read.
 function _solver_context(solver::AbstractSolver, spec, gauge, groups, sizes, exec)
     antennas = spec.geom.antennas
-    model = Calibration.resolve(model_components(solver, spec), antennas, spec.geom)
+    model = Calibration.resolve(solver_model(solver, spec), antennas, spec.geom)
     supports_antenna_heterogeneity(solver) ||
         Calibration.require_antenna_uniform(model, antennas, string(nameof(typeof(solver))))
     layout = plan_parameters(model, antennas, spec.geom; require_nonempty = false)
