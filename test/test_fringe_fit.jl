@@ -406,8 +406,6 @@ end
         # component", an implementation detail of the fringe fit.
         @test !(:matched_kind in names(Gustavo.Fring))
         @test !(:matched_kind in names(Gustavo))
-        @test :can_fit in names(Gustavo.Fring)
-        @test :validate_model in names(Gustavo.Fring)
     end
 
 end

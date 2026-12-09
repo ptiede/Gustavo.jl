@@ -28,6 +28,10 @@ data, and the station solve's are fields of
 [`FringeClosure`](@ref Gustavo.FringeClosure), fit on the search's detections. Phase sense,
 parameter signs and units are fixed in [Conventions](@ref conventions).
 
+The diagnostics on this page, such as [`fringe_snr_table`](@ref) and
+[`fringe_search_map`](@ref), are exported from `Gustavo.Fring`; a script that
+calls them starts with `using Gustavo, Gustavo.Fring`.
+
 ## Matched filter
 
 Write the visibility measured on one baseline, for one correlation product, at
@@ -861,7 +865,7 @@ prior's interpolation of its neighbors, and so counts as calibrated.
 Hyperparameters given as densities are estimated per station and feed node by
 MAP-EM: the E-step is the Gaussian posterior of the station values, the M-step
 maximizes each chain's expected log prior plus its hyperprior. The estimates
-are in `sol.info.priors`.
+are in `sol.info.priors`, one array over `(AntennaName, FeedNode)` per component.
 
 [`OutlierMixture`](@ref Gustavo.Fring.OutlierMixture) replaces the robust
 loss with a model of the detections: each is explained by the station values,

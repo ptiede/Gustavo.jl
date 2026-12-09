@@ -10,7 +10,7 @@ struct GroupProbe{F} <: Gustavo.AbstractSolver
     f::F
 end
 GroupProbe() = GroupProbe(group -> group)
-Gustavo.solve(s::GroupProbe, ctx) = (; seen = each_group(s.f, ctx))
+Gustavo.solve(s::GroupProbe, ctx) = (; seen = Gustavo.each_group(s.f, ctx))
 
 _probe(solver, data; kw...) =
     fit(solver, data; kw...).info.seen

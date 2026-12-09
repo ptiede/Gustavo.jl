@@ -153,13 +153,25 @@ end
         @test n in top
     end
 
-    # The corrections, and reading scan groups in a solver.
+    # The corrections, and the options a fit is configured with.
     for n in (
-            :normalize_by_autocorrelations!, :scale_weights!, :calibrate!,
-            :each_group, :ExecutionConfig,
+            :normalize_by_autocorrelations!, :scale_weights!, :calibrate!, :ExecutionConfig,
+            :LeastSquares, :SoftL1, :OutlierMixture, :FullGrid, :HierarchicalMBD,
         )
         @test n in top
     end
+
+    # The solver-authoring hooks are public at the top level, not exported.
+    for n in (
+            :AbstractSolver, :solve, :SolveContext, :solver_model, :solver_gauge, :each_group,
+            :supports_antenna_heterogeneity, :can_fit, :validate_model, :resolve_gauge,
+            :place_tsys,
+        )
+        @test Base.ispublic(Gustavo, n)
+        @test !Base.isexported(Gustavo, n)
+    end
+    @test Gustavo.can_fit === Gustavo.Fring.can_fit
+    @test Gustavo.solver_model === Gustavo.Calibration.solver_model
 
     # The two submodules, named at the top level.
     for n in (:Calibration, :Fring)
@@ -169,7 +181,7 @@ end
     # Every axis name a stored or returned array can carry, so scripts index
     # them with a bare `using Gustavo`. `Ti` is DimensionalData's dim under
     # both names — the same binding, so no ambiguity when both are loaded.
-    for n in (:Polarization, :Frequency, :AntennaName, :BaselineID, :Ti, :UVW, :Feed, :Scan, :AntennaPair, :FeedPair)
+    for n in (:Polarization, :Frequency, :AntennaName, :BaselineID, :Ti, :UVW, :Feed, :FeedNode, :Scan, :AntennaPair, :FeedPair)
         @test n in top
         @test getproperty(Gustavo, n) <: DimensionalData.Dimension
     end
@@ -184,10 +196,25 @@ end
     @test !(:ComponentPlan in names(Gustavo.Calibration))
     @test Gustavo.Calibration.ComponentPlan isa Type
 
-    # The term-authoring interface: the hooks a new `AbstractGainTerm`
-    # implements, exported as Gustavo's documented extension point.
-    for n in (:term_axes, :param_shapes, :term_eval, :freq_coordinate, :time_coordinate)
-        @test n in names(Gustavo.Calibration)
+    # The term-authoring interface and the model layer a solver builds on:
+    # public, not exported.
+    for n in (
+            :term_axes, :param_shapes, :term_eval, :freq_coordinate, :time_coordinate,
+            :DataGeometry, :plan_parameters, :evaluate_gains, :solver_model,
+        )
+        @test Base.ispublic(Gustavo.Calibration, n)
+        @test !Base.isexported(Gustavo.Calibration, n)
+    end
+    for n in (:AbstractRobustLoss, :can_fit, :validate_model)
+        @test Base.ispublic(Gustavo.Fring, n)
+        @test !Base.isexported(Gustavo.Fring, n)
+    end
+    # Kernels and bookkeeping stay private.
+    for n in (:segment_groups, :is_fixed_hyper, :remap_gauge, :validate_gain_model)
+        @test !Base.ispublic(Gustavo.Calibration, n)
+    end
+    for n in (:fringe_plane, :solve_adhoc, :AbstractSearchAlgorithm, :_mbd_axes)
+        @test !Base.ispublic(Gustavo.Fring, n)
     end
     @test !(:nparams_per_block in names(Gustavo.Calibration))
     @test Gustavo.Calibration.nparams_per_block isa Function

@@ -50,11 +50,14 @@ include("data/autocorrelations.jl")
 
 include("Calibration.jl")
 using .Calibration
+using .Calibration: DataGeometry, GeometryWindow, ParameterLayout, plan_parameters,
+    resolve_gauge, check_gauge_components
 # Solvers add methods to `solver_model`.
 import .Calibration: solver_model
 
 include("Fring.jl")
 using .Fring
+using .Fring: can_fit, validate_model
 
 include("fitting.jl")
 
@@ -67,10 +70,11 @@ export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, FeedNode
 export load_uvfits, write_uvfits
 export GUSTAVO_VISIBILITY_SCHEMA, feed_pairs
 export DynamicScheduler, StaticScheduler, GreedyScheduler, SerialScheduler
-export AbstractGauge, PinAntenna, ZeroSumPhase, ByComponent, resolve_gauge
+export AbstractGauge, PinAntenna, ZeroSumPhase, ByComponent
 export calibrate, calibrate!
 export FringeSearch, FringeClosure, Stationization, OutlierMixture, default_fringe_model, Bandpass,
     Adhoc, default_adhoc_model, JointSmoother, PhaseCal
+export LeastSquares, SoftL1, FullGrid, HierarchicalMBD
 # The gain-model vocabulary: everything a `model =` argument is written
 # in — components, terms, segmentations, feed tyings — under a bare
 # `using Gustavo`.
@@ -83,12 +87,10 @@ export AbstractTimeSegmentation, GlobalTime, PerScan, PerIntegration, TimeBlocks
     InstrumentScans
 export AbstractFrequencySegmentation, GlobalFrequency, PerSpectralWindow,
     ChannelBlocks, FreqGroups, BandGroups
-# Verbs, solver protocol, execution config.
+# Verbs and execution config.
 export fit
-export AbstractSolver, ExecutionConfig, ProgressLogger, mapsets, write!
+export ExecutionConfig, ProgressLogger, mapsets, write!
 export outer_executor, inner_executor
-export each_group, solver_model, solver_gauge
-export supports_antenna_heterogeneity
 export scale_weights!, weight_scales, normalize_by_autocorrelations!
 export signal_information, flag_low_signal!
 export apriori_calibrate!, TsysPlacement, ScanMean, LinearInTime, NearestInTime
@@ -98,6 +100,8 @@ export CalibrationSolution, ComponentFit
 export gains, plot_gain_phases
 export save_solution, load_solution
 
-# Unexported because the names are common: a solver author extends `solve`.
-public solve, SolveContext
+# The solver-authoring hooks.
+public AbstractSolver, solve, SolveContext, solver_model, solver_gauge, each_group
+public supports_antenna_heterogeneity, can_fit, validate_model, resolve_gauge
+public place_tsys
 end

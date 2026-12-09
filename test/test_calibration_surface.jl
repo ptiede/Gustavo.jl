@@ -17,12 +17,12 @@
     @testset "gauge by antenna code" begin
         ps, _ = _build_fringe_ps()    # antennas named A1..A4
         names = CAL.DataGeometry(ps).antennas
-        @test resolve_gauge(PinAntenna(3), names).refs == [3]
-        @test resolve_gauge(PinAntenna("A2"), names).refs == [2]
-        @test resolve_gauge(PinAntenna(:A4), names).refs == [4]
+        @test Gustavo.resolve_gauge(PinAntenna(3), names).refs == [3]
+        @test Gustavo.resolve_gauge(PinAntenna("A2"), names).refs == [2]
+        @test Gustavo.resolve_gauge(PinAntenna(:A4), names).refs == [4]
         # A ranked list resolves entry by entry, keeping order.
-        @test resolve_gauge(PinAntenna(["A4", 1]), names).refs == [4, 1]
-        @test_throws ArgumentError resolve_gauge(PinAntenna("ZZ"), names)
+        @test Gustavo.resolve_gauge(PinAntenna(["A4", 1]), names).refs == [4, 1]
+        @test_throws ArgumentError Gustavo.resolve_gauge(PinAntenna("ZZ"), names)
         # End-to-end (new engine): code "A1" resolves to index 1 → identical solve.
         by_code = _fringe_fit(ps, FringeClosure(; gauge = PinAntenna("A1")))
         by_idx = _fringe_fit(ps, FringeClosure(; gauge = PinAntenna(1)))
@@ -81,7 +81,7 @@ end
         geom = CAL.DataGeometry(ps)
         groups = XRadio.groupby(ps, XRadio.ByScan())
         sizes = [Gustavo._group_bytes(g) for g in values(groups)]
-        gauge = resolve_gauge(PinAntenna(1), geom.antennas)
+        gauge = Gustavo.resolve_gauge(PinAntenna(1), geom.antennas)
         ctx = Gustavo._solver_context(ff, (; geom), gauge, groups, sizes, ExecutionConfig())
         @test isconcretetype(typeof(ctx))
         for f in (:model, :layout, :geom, :θ, :gauge, :groups, :exec, :passes)

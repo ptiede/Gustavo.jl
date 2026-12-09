@@ -109,7 +109,8 @@ and `x` by field name, never by iterating the `NamedTuple`.
 
 A term whose phase grows as the square of the offset from `f0` — not
 physical, but a compact illustration of every hook. The hooks are functions of
-`Gustavo.Calibration`, so a new term imports the ones it extends by name:
+`Gustavo.Calibration`, `public` but not exported, so a new term imports the ones
+it extends by name:
 
 ```julia
 using Gustavo

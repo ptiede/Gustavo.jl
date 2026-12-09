@@ -46,45 +46,29 @@ Provided by `GustavoMakieExt`.
 """
 function plot_gain_phases end
 
-# Feed / correlation-product conventions
+# The names `Gustavo` re-exports: the gain-model vocabulary and the solution
+# surface.
 export feed_pairs
-
-# Gauge conventions for station-based solves
 export AbstractGauge, PinAntenna, ZeroSumPhase, ByComponent
-export GaugeFreedom, GaugeFreedoms, gauge_constraints, gauge_constraint, gauge_anchor
-export resolve_gauge, remap_gauge, gauge_antenna_order, check_gauge_components
-
-# ── Unified gain-model framework ─────────────────────────────────────────────
-# Segmentation vocabulary
 export AbstractTimeSegmentation, AbstractFrequencySegmentation
 export GlobalTime, PerScan, PerIntegration, TimeBlocks, InstrumentScans
 export GlobalFrequency, PerSpectralWindow, ChannelBlocks, FreqGroups, BandGroups
-export DataGeometry, time_segment_ids, freq_segment_ids, segment_groups, common_refinement
-export resolve, segment_ranges, fringe_freq_groups
-
-# Terms
-export AbstractGainTerm
-export ConstantTerm, Delay, Dispersion, Rate, Polynomial
-# The term-authoring interface: the hooks a new `AbstractGainTerm` implements.
-export term_axes, param_shapes, term_eval
-export freq_coordinate, time_coordinate, freq_coord_state, time_coord_state
-
-# Models and tying
+export AbstractGainTerm, ConstantTerm, Delay, Dispersion, Rate, Polynomial
 export GainComponent, GainModel, with_antenna
-export AbstractPrior, IIDPrior, RandomWalkPrior, OUPrior, CARMAPrior, RealRoot, ComplexRoots, resolve_prior, is_fixed_hyper
+export AbstractPrior, IIDPrior, RandomWalkPrior, OUPrior, CARMAPrior, RealRoot, ComplexRoots
 export AbstractFeedTying, PerFeed, SharedFeeds, SingleFeed, ExceptFeed
-export phase_components, logamp_components, solver_model
-export antenna_components
-export validate_gain_model, component_label
-
-
-# Parameter layout and pure evaluation
-export ParameterLayout, plan_parameters, antenna_blocks
-export evaluate_gains
-
-# Calibration solution container, apply, serialization
-export CalibrationSolution, ComponentFit, GeometryWindow
+export antenna_components, component_label
+export CalibrationSolution, ComponentFit
 export gains, plot_gain_phases
-export save_solution, load_solution, storage_constructor, storage_arguments
+export save_solution, load_solution
+
+# For solver and term authors.
+public GaugeFreedom, GaugeFreedoms, gauge_constraints, gauge_constraint, gauge_anchor, resolve_gauge
+public DataGeometry, GeometryWindow, resolve, fringe_freq_groups
+public term_axes, param_shapes, term_eval
+public freq_coordinate, time_coordinate, freq_coord_state, time_coord_state
+public storage_constructor, storage_arguments
+public resolve_prior, phase_components, logamp_components, solver_model
+public ParameterLayout, plan_parameters, antenna_blocks, evaluate_gains
 
 end

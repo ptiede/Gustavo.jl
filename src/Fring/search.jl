@@ -18,18 +18,8 @@
 """
     AbstractSearchAlgorithm
 
-How the delay search lays out its FFT grid. Built-ins: [`FullGrid`](@ref) and
+How the delay search lays out its FFT grid: [`FullGrid`](@ref) or
 [`HierarchicalMBD`](@ref).
-
-A custom algorithm subtypes this and defines
-
-    Gustavo.Fring.mbd_axes(alg, freqs, fax, tax, rates, opts, ::Type{C}) -> band geometry or nothing
-
-returning `nothing` to run the single full-grid FFT, or the hierarchical band
-geometry to run the two-stage search. `C` is the search's compute type (the
-visibility block's eltype), needed to build any FFT plans the geometry carries.
-There is no fallback: an algorithm with no method is an error rather than a
-silent switch to a different search.
 """
 abstract type AbstractSearchAlgorithm end
 
@@ -86,8 +76,7 @@ recorded `pfa`.
   bottleneck. Cost is quadratic — the grid is `oversample·nchan ×
   oversample·ntime`, so 8 is ~16× the work of 2.
 - `quad_interp`   : polish the peak off-grid on the exact matched filter. Default true.
-- `algorithm`     : an [`AbstractSearchAlgorithm`](@ref) — [`FullGrid`](@ref) or
-  [`HierarchicalMBD`](@ref) — or the sentinel `:auto` (default), which picks
+- `algorithm`     : [`FullGrid`](@ref)`()`, [`HierarchicalMBD`](@ref)`()`, or the sentinel `:auto` (default), which picks
   between them from the frequency axis: `HierarchicalMBD` when the axis has ≥ 2
   band blocks and the common grid would be > 4× the real channel count (mostly
   zero-padding), else `FullGrid`. Contiguous-band data (e.g. VLBA) always takes
@@ -843,8 +832,7 @@ _resolve_algorithm(alg::AbstractSearchAlgorithm, freqs, fax::_Axis) = alg
 function _resolve_algorithm(alg::Symbol, freqs, fax::_Axis)
     alg === :auto || throw(
         ArgumentError(
-            "FringeSearch: algorithm must be :auto or an AbstractSearchAlgorithm " *
-                "(FullGrid(), HierarchicalMBD()); got :$(alg)"
+            "FringeSearch: algorithm must be :auto, FullGrid() or HierarchicalMBD(); got :$(alg)"
         )
     )
     # Hierarchical only when the common grid is mostly padding (> 4× the real
@@ -911,20 +899,11 @@ _with_oversample(s::FringeSearch, oversample::Int) = FringeSearch(;
     s.delay_window, s.rate_window, oversample, s.quad_interp, s.algorithm, s.steer_cells, s.readout,
 )
 
-# The hierarchical band geometry for `alg`, or `nothing` to run the single
-# full-grid FFT. The extension point for a custom `AbstractSearchAlgorithm`:
-# dispatch is on the algorithm alone, so the remaining arguments stay
-# unannotated and an out-of-package method is unambiguously more specific.
-mbd_axes(alg::AbstractSearchAlgorithm, freqs, fax, tax, rates, opts, ::Type{C}) where {C} =
-    throw(
-    ArgumentError(
-        "FringeSearch: $(typeof(alg)) defines no `Gustavo.Fring.mbd_axes` method"
-    )
-)
+# The hierarchical band geometry for one scan, or `nothing` to run the single
+# full-grid FFT.
+_mbd_axes(::FullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
 
-mbd_axes(::FullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
-
-function mbd_axes(::HierarchicalMBD, freqs, fax, tax, rates, opts, ::Type{C}) where {C}
+function _mbd_axes(::HierarchicalMBD, freqs, fax, tax, rates, opts, ::Type{C}) where {C}
     mbd = _hierarchical_axes(freqs, fax, tax, rates, opts, C)
     mbd isa AbstractString && throw(
         ArgumentError("HierarchicalMBD cannot search this scan: $mbd. Use FullGrid() or algorithm = :auto.")
@@ -943,7 +922,7 @@ end
 # `:auto` runs the full grid wherever the hierarchical search cannot run.
 function _maybe_mbd_axes(freqs::AbstractVector, fax::_Axis, tax::_Axis, rates::AbstractVector, opts::FringeSearch, ::Type{C}) where {C}
     alg = _resolve_algorithm(opts.algorithm, freqs, fax)
-    (opts.algorithm === :auto && alg isa HierarchicalMBD) || return mbd_axes(alg, freqs, fax, tax, rates, opts, C)
+    (opts.algorithm === :auto && alg isa HierarchicalMBD) || return _mbd_axes(alg, freqs, fax, tax, rates, opts, C)
     mbd = _hierarchical_axes(freqs, fax, tax, rates, opts, C)
     return mbd isa AbstractString ? nothing : mbd
 end

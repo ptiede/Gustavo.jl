@@ -521,15 +521,7 @@ end
     @test_throws "coordinate vector" FR._exact_matched_filter(X32, freqs, times[2:end], f0, t0, τ_true, ṙ_true)
 end
 
-# An algorithm defined OUTSIDE the package — the only thing that proves
-# `AbstractSearchAlgorithm` is a real extension point rather than a declared one.
-struct _ProbeFullGrid <: FR.AbstractSearchAlgorithm end
-FR.mbd_axes(::_ProbeFullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
-
-# Subtypes the seam but implements nothing.
-struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
-
-@testset "Search algorithm seam" begin
+@testset "Search algorithm choice" begin
     # A VGOS-style axis: 8 narrow bands spread over a wide span, so :auto
     # resolves to the hierarchical path and the two built-ins differ.
     Δf = 1.0e6
@@ -541,8 +533,8 @@ struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
     fax = FR._uniform_axis(freqs)
 
     @test FR._resolve_algorithm(:auto, freqs, fax) isa FR.HierarchicalMBD
-    # An explicit algorithm passes through untouched, including a foreign one.
-    for alg in (FR.FullGrid(), FR.HierarchicalMBD(), _ProbeFullGrid())
+    # An explicit algorithm passes through untouched.
+    for alg in (FR.FullGrid(), FR.HierarchicalMBD())
         @test FR._resolve_algorithm(alg, freqs, fax) === alg
     end
     # A contiguous axis has nothing to decompose, so :auto stays on the full grid.
@@ -562,18 +554,11 @@ struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
     @test FR._search_axes(freqs, times, mbd, ComplexF64).mbd !== nothing
     @test FR._search_axes(contig, times, auto, ComplexF64).mbd === nothing
 
-    # The foreign algorithm reaches the search and selects the full-grid path.
-    probe = FR.FringeSearch(algorithm = _ProbeFullGrid())
-    @test FR._search_axes(freqs, times, probe, ComplexF64).mbd === nothing
+    # An explicit FullGrid runs the full grid even where :auto would not.
+    @test FR._search_axes(freqs, times, FR.FringeSearch(algorithm = FR.FullGrid()), ComplexF64).mbd === nothing
     f0, t0 = mean(freqs), mean(times)
     V = inject_fringe(freqs, times, f0, t0; delay = 13.7e-9, rate = 6.0e-3, phase = -0.9)
     W = ones(Float64, size(V))
-    d_probe = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = probe)
-    d_full = FR.baseline_fringe_search(
-        FR.fringe_plane(V, W, freqs, times), f0, t0; opts = FR.FringeSearch(algorithm = FR.FullGrid())
-    )
-    @test d_probe.delay == d_full.delay
-    @test d_probe.snr == d_full.snr
 
     # Channel order is immaterial: the whole axis reversed, or every band running
     # down in frequency as a lower-sideband window does, takes the same
@@ -588,18 +573,12 @@ struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
         @test d.snr ≈ d_up.snr
     end
 
-    # No silent fallback: an algorithm with no `mbd_axes` method is an error,
-    # not a quiet switch to a different search.
-    @test_throws "defines no `Gustavo.Fring.mbd_axes` method" FR._search_axes(
-        freqs, times, FR.FringeSearch(algorithm = _ProbeUnimplemented()), ComplexF64
-    )
-
     # The sentinel is the ONLY Symbol accepted; the retired :full/:mbd names
     # fail loudly rather than being silently reinterpreted.
     for bogus in (:full, :mbd, :bogus)
         opts = FR.FringeSearch(algorithm = bogus)
         @test_throws ArgumentError FR._search_axes(freqs, times, opts, ComplexF64)
-        @test_throws "algorithm must be :auto or an AbstractSearchAlgorithm" FR._search_axes(
+        @test_throws "algorithm must be :auto, FullGrid() or HierarchicalMBD()" FR._search_axes(
             freqs, times, opts, ComplexF64
         )
     end

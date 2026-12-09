@@ -9,7 +9,11 @@ model it solves and fits it, reading each scan group through
 [`each_group`](@ref) as many times as its solve needs. This page is the solver contract, followed by a
 worked example: the shipped per-integration gain solver, [`Adhoc`](@ref).
 
-A solver is an [`AbstractSolver`](@ref), which solves gains. Corrections, which
+A solver is an [`AbstractSolver`](@ref): `fit(solver, data)` takes a solver and
+data to a [`CalibrationSolution`](@ref). The fringe closure is the one fit that
+does not start from data: `fit(::FringeClosure, detections)` takes the detections
+a [`FringeSearch`](@ref Gustavo.Fring.FringeSearch) returns, and `FringeClosure`
+is not an `AbstractSolver`. Corrections, which
 change the data a later fit reads, are functions that modify a Measurement Set
 in place and return it, such as [`scale_weights!`](@ref) and
 [`calibrate!`](@ref); they are applied to the data before `fit` is called.
@@ -24,6 +28,12 @@ An `AbstractSolver` subtype implements [`solve`](@ref) and some of these hooks:
 | [`solver_gauge`](@ref) | the gauge that fixes the solver's undetermined station values | `nothing` |
 | [`solve`](@ref) | fill θ; return diagnostics | required |
 | [`supports_antenna_heterogeneity`](@ref) | can the solver loop over ragged station blocks? | `false` |
+| [`can_fit`](@ref) | can the solver fit this component? | `false` |
+| [`validate_model`](@ref) | does the whole model meet the solver's requirements? | accepts |
+
+The hooks are `public` in `Gustavo` but not exported, so a solver defined
+outside the package extends them qualified, `Gustavo.solve(s::MySolver, ctx) = …`.
+The worked example below is Gustavo's own code, written inside the module.
 
 The execution model behind them:
 
@@ -70,8 +80,8 @@ end
 
 `solver_model` returns that model after vetting it against the solver,
 before any data is read: every component must pass
-[`can_fit`](@ref Gustavo.Fring.can_fit) for the solver, and the whole tree
-must pass [`validate_model`](@ref Gustavo.Fring.validate_model). A rejected
+[`can_fit`](@ref) for the solver, and the whole tree
+must pass [`validate_model`](@ref). A rejected
 component throws, naming what the solver accepts, rather than leaving a θ
 block at zero:
 
