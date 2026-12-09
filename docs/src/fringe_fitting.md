@@ -144,11 +144,14 @@ response onto a grid of spacing
 so ``P`` is the number of grid cells laid across the main lobe. Padding adds no
 information; it evaluates an existing response more finely.
 
-Zero padding does not remove scalloping, so the grid cell is not reported. The
-FFT peak is used as a starting point, and ``|D|`` is maximized off the grid by
-per-axis parabolic steps (`_polish_peak_exact!`), the sum being evaluated
-directly at each trial. The amplitude and phase are read from that exact
-value,
+Zero padding does not remove scalloping, so the grid cell is not reported.
+Maximized over amplitude and phase, the single-baseline model's log-likelihood
+is ``|D(\tau, \dot r)|^2 / 2\sum w``, so the FFT grid is that likelihood
+sampled on a lattice. The search takes the in-window grid maximum as a
+starting point and maximizes ``|D|^2`` off the grid by Newton's method
+(`_mle`), with the gradient and Hessian of the sum evaluated exactly at each
+step, each step held within one grid cell and accepted only if it raises
+``|D|``. The amplitude and phase are read from the exact value at the maximum,
 
 ```math
 D_\mathrm{ref} = \sum w V \exp\!\big(-2\pi i[\hat\tau(f - f_0) + \hat{\dot r}(t - t_0)]\big),
@@ -250,10 +253,10 @@ The second stage's transform is periodic with ambiguity
 can be comparable to ``\mathcal{A}``, so the correct cycle cannot be chosen by
 rounding to the SBD estimate. Every candidate
 ``\tau = \mathrm{mbd} + k\mathcal{A}`` lying within about 1.5 SBD bins of the
-SBD estimate and inside the delay window is instead evaluated on the exact
-filter, and the largest is retained. The exact filter responds to the in-band
-slope, which is the quantity that distinguishes the candidates. The selected
-candidate is then refined as on the full-grid path.
+SBD estimate and inside the delay window is instead a starting point for the
+same maximum-likelihood step as on the full-grid path, and the candidate whose
+maximum is highest is retained. The exact filter responds to the in-band
+slope, which is the quantity that distinguishes the candidates.
 
 `algorithm = :auto` (the default) selects `HierarchicalMBD` when the common
 grid would exceed four times the occupied channel count, on a sorted,
@@ -267,17 +270,16 @@ and detection statistics, so their detections are directly comparable.
 ### Per-window readout
 
 `FringeSearch(; readout = PerSpectralWindow())` also measures each spectral
-window ``s`` at the joint peak ``(\hat\tau, \hat{\dot r})``. The plane is
-collapsed in time once at the joint rate,
+window ``s`` at the joint peak ``(\hat\tau, \hat{\dot r})``. Each window's
+delay ``\tau_s`` maximizes its own matched filter at the joint rate,
 
 ```math
-S(f) = \sum_t w(f,t)\, V(f,t)\, \exp\!\big(-2\pi i \hat{\dot r}(t - t_0)\big),
+|D_s(\tau)| = \Big|\sum_{f \in s} \sum_t w V \exp\!\big(-2\pi i[\tau(f - f_s) + \hat{\dot r}(t - t_0)]\big)\Big|,
 ```
 
-and each window's delay ``\tau_s`` maximizes
-``|D_s(\tau)| = |\sum_{f \in s} S(f) \exp(-2\pi i \tau (f - f_s))|`` by the same
-parabolic polish as the joint peak, started at ``\hat\tau`` and confined to
-about one resolution element ``1/B_s`` of the window. The window's phase is
+by the same Newton step as the joint peak with the rate held fixed, started at
+``\hat\tau`` with steps of at most one resolution element ``1/B_s`` of the
+window. The window's phase is
 ``\arg D_s(\tau_s)``, referred to its mean frequency ``f_s`` and the epoch
 ``t_0``; its amplitude and SNR are ``|D_s|/\sum w`` and
 ``|D_s|/\sqrt{\sum w}``, with the sums over the window's samples.
@@ -949,7 +951,9 @@ plot_fringe_search(m)
 
 `fringe_search_map(FringeSearch(...), g; baseline, feeds)` draws the surface
 without a prior search: it gathers and searches that one cell only, and its
-`pfa` is over that one search's cells rather than the scan's family.
+`pfa` is over that one search's cells rather than the scan's family. Either
+form also takes a single `MeasurementSet` of one scan in place of the scan
+group; with detections, it must hold every spectral window their search did.
 
 [`coherence_report`](@ref) measures how much amplitude coherent averaging
 loses, η = |Σ w·V| / Σ(w·|V|), against time-averaging interval and

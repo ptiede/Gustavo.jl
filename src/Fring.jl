@@ -11,7 +11,7 @@ module Fring
 
 using OhMyThreads: tforeach, tmap, DynamicScheduler, SerialScheduler, TaskLocalValue
 using ..Gustavo: Frequency, BaselineID, Feed, FeedNode, Polarization, Scan, AntennaPair, FeedPair, SpectralWindow, AntennaName,
-    feed_pairs, check_layer_axes, _cell_plane, max_tasks
+    feed_pairs, check_layer_axes, _cell_plane, max_tasks, _one_member
 using ..Calibration
 import XRadio
 import LinearSolve

@@ -277,23 +277,21 @@ function steer_scan(
         windows, executor, t0::Real,
     )
     station(x, a, f) = x[AntennaName(At(a)), Feed(At(f))]
-    return _measure_cells(gc, windows, Float64(t0), executor, _ -> nothing) do ws, j, q
+    return _measure_cells(gc, windows, geom.f0, t0, executor, _ -> nothing) do _, lik, j, q
         a, b = gc.antenna_pairs[j]
         fa, fb = gc.feeds[q]
         delay = station(predicted.delay, a, fa) - station(predicted.delay, b, fb)
         rate = station(predicted.rate, a, fa) - station(predicted.rate, b, fb)
-        _steered_detection(ws.X, ws.Wm, gc, geom.f0, Float64(t0), delay, rate, params.steer_cells)
+        _steered_detection(lik, delay, rate, params.steer_cells)
     end
 end
 
-# The matched filter of the weighted plane `(X, Wm)` at `(delay, rate)` as a
-# `Detection` whose `pfa` is over `cells` trials.
-function _steered_detection(X, Wm, gc::GroupCells, f0, t0, delay, rate, cells)
-    T = real(eltype(X))
-    Wsum = sum(Wm)
-    (Wsum > 0 && isfinite(delay) && isfinite(rate)) || return _invalid_detection(T)
-    D = _exact_matched_filter(X, gc.freqs, gc.times, f0, t0, delay, rate)
-    return _detection(D, T(delay), T(rate), Wsum, cells)
+# `lik`'s matched filter at `(delay, rate)` as a `Detection` whose `pfa` is over
+# `cells` trials.
+function _steered_detection(lik::FringeLikelihood, delay, rate, cells)
+    T = typeof(lik.Wsum)
+    (lik.Wsum > 0 && isfinite(delay) && isfinite(rate)) || return _invalid_detection(T)
+    return _detection(_matched_filter(lik, delay, rate), T(delay), T(rate), lik.Wsum, cells)
 end
 
 # The flag block for the solution `info` (plain parallel vectors): the

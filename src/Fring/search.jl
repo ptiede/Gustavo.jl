@@ -8,7 +8,7 @@
 # Precision: the compute type `C` follows the visibility block's own eltype, so
 # a `ComplexF32` caller's FFT runs natively in `Float32`. Axis origins and
 # spacings (`_uniform_axis`'s `origin`/`step`, `MBDAxes`'s `f_lo`)
-# and the `freqs`/`times` that `_exact_matched_filter` uses must stay `Float64`
+# and the `freqs`/`times` that `_matched_filter` and `_mle` use must stay `Float64`
 # whatever `C` is: they are absolute physical values near 10¹¹ Hz, and
 # `Float32`'s ~7 significant digits would quantize a GHz-scale origin to within
 # a few kHz, enough to misround channel bins on fine spacing. Only relative
@@ -67,7 +67,7 @@ recorded `pfa`.
 - `oversample`    : zero-padding factor per axis, equivalently the number of grid
   cells laid across the main lobe of the delay (or rate) response. It sets which
   lobe the search finds, not how accurately the peak is then measured — the peak
-  is polished off-grid on the exact matched filter — so it only has to be fine
+  is then found off the grid by maximizing the exact matched filter — so it only has to be fine
   enough to tell the main lobe from the alias lobes a gapped axis puts beside it.
   `:auto` (default) therefore reads each axis's factor off that axis's own
   sparsity: 2 for contiguous channels or integrations, rising to 8 as the bands
@@ -86,7 +86,7 @@ recorded `pfa`.
 - `readout`       : how [`search_scan`](@ref) reads each cell out at its peak.
   `GlobalFrequency()` (default) reads the joint peak alone. `PerSpectralWindow()`
   also measures each spectral window at the joint peak: the window's delay,
-  polished within the window from the joint delay, and its phase, amplitude and
+  refined within the window from the joint delay, and its phase, amplitude and
   SNR, the phase referred to the window's mean frequency. The joint search is
   unchanged, so every window shares its rate and `pfa`.
 """
@@ -143,23 +143,19 @@ function _detection(Dref, delay, rate, Wsum::T, family_cells::Real) where {T}
 end
 
 # One task's buffers for the cells of a scan: the cell's weighted plane
-# `X = w·v` and `Wm = w` (zero at an unusable sample), the vectors the
-# exact-filter polish collapses the plane into, and the search algorithm's own
-# `scratch` (`nothing` for a measurement that runs no search).
+# `X = w·v` and `Wm = w` (zero at an unusable sample), the `_mle` buffers, and
+# the search algorithm's own `scratch` (`nothing` for a measurement that runs no
+# search).
 struct FringeWorkspace{M <: AbstractMatrix, W <: AbstractMatrix, B, R}
     X::M
     Wm::W
-    polish::B
+    buffers::B
     scratch::R
 end
 
 # The workspace around the plane `(X, Wm)`, its scratch `scratch_of(X)`.
-function FringeWorkspace(X::AbstractMatrix, Wm::AbstractMatrix, scratch_of)
-    C = eltype(X)
-    S = similar(X, C, (axes(X, 1),))
-    polish = (; S, Tt = similar(X, C, (axes(X, 2),)), cf = similar(S))
-    return FringeWorkspace(X, Wm, polish, scratch_of(X))
-end
+FringeWorkspace(X::AbstractMatrix, Wm::AbstractMatrix, scratch_of) =
+    FringeWorkspace(X, Wm, _mle_buffers(X), scratch_of(X))
 
 # The scan's shared FFT plan at compute type `C`. `FFTW.MEASURE` times candidate
 # transforms when a size is first planned (about a second; FFTW remembers the
@@ -167,7 +163,7 @@ end
 # search grids than the `ESTIMATE` heuristic. Its choice can differ between runs,
 # and with it the FFT's rounding, but the FFT only places the grid peak: the
 # reported delay, rate, phase and SNR come from the exact matched filter at the
-# polished peak. The plan depends only on the padded grid size and `C`, so it is
+# maximum likelihood point. The plan depends only on the padded grid size and `C`, so it is
 # built once per scan and shared read-only across every baseline/task: FFTW
 # executes one plan concurrently across threads through out-of-place
 # `mul!(D, plan, G)`, which never mutates the plan.
@@ -344,24 +340,18 @@ end
 # narrowing: `coord` and `origin` are absolute (Hz, s) values.
 @inline _phasor(::Type{T}, x, coord, origin) where {T} = cis(-2 * T(π) * T(x) * T(coord - origin))
 
-# Grid the weighted plane `(X, Wm)` of channels `rows` onto `G` (zeroed here),
-# the frequency axis starting at `forigin` with spacing `fax.step`; returns
-# `Wsum` plus the total weight gridded. Samples off `G` are dropped.
-function _grid!(
-        G::AbstractMatrix{C}, X, Wm, freqs, times, rows, forigin::Real, fax::_Axis, tax::_Axis,
-        Wsum::T,
-    ) where {C, T}
+# Grid the channels `rows` of `lik`'s weighted plane onto `G` (zeroed here), the
+# frequency axis starting at `forigin` with spacing `fax.step`.
+function _grid!(G::AbstractMatrix{C}, lik, rows, forigin::Real, fax::_Axis, tax::_Axis) where {C}
+    (; X, Wm, freqs, times) = lik
     fill!(G, zero(C))
     for ti in axes(X, 2), ci in rows
-        w = Wm[ci, ti]
-        iszero(w) && continue
+        iszero(Wm[ci, ti]) && continue
         bf = fax.degenerate ? 1 : round(Int, (freqs[ci] - forigin) / fax.step) + 1
         bt = tax.degenerate ? 1 : round(Int, (times[ti] - tax.origin) / tax.step) + 1
-        (1 <= bf <= size(G, 1) && 1 <= bt <= size(G, 2)) || continue
         G[bf, bt] += X[ci, ti]
-        Wsum += w
     end
-    return Wsum
+    return G
 end
 
 # `X` and `Wm` are one `(Frequency, Ti)` plane labeled by `freqs` and `times`.
@@ -372,222 +362,212 @@ function _check_plane(X, Wm, freqs, times)
     return nothing
 end
 
-# Grid the plane onto `s.G` and transform it into `s.D`; returns Σw.
-function _transform!(s::FullGridScratch, grid::FullGridAxes, X, Wm, freqs, times, ax::SearchAxes{T}) where {T}
-    Wsum = _grid!(s.G, X, Wm, freqs, times, axes(X, 1), ax.fax.origin, ax.fax, ax.tax, zero(T))
-    Wsum > 0 && mul!(s.D, grid.plan, s.G)
-    return Wsum
+# ── One cell: likelihood → coarse peak → MLE ─────────────────────────────────
+#
+# The single-baseline model V = A·cis(φ + 2π[τ(f−f0) + ṙ(t−t0)]) with weights w
+# has, maximized over A and φ, the profile log-likelihood
+#
+#     ℓ(τ, ṙ) = |D(τ, ṙ)|² / 2Σw,   D = Σ w·V·cis(−2π[τ(f−f0) + ṙ(t−t0)]),
+#
+# with Â = |D|/Σw, φ̂ = arg D and SNR |D|/√Σw at its maximum. The search
+# algorithm evaluates |D| on a grid and returns starting points at the
+# in-window argmax (the coarse peak); `_mle` maximizes |D|² off the grid from
+# each, and the highest maximum is the detection.
+
+"""
+    FringeLikelihood(X, Wm, freqs, times, f0, t0[, Wsum])
+
+The profile likelihood of one cell's weighted plane `X = w·v`, `Wm = w`
+(`(Frequency, Ti)`, labeled by `freqs` and `times`), its phases referred to
+`(f0, t0)`; `Wsum` is `sum(Wm)`.
+"""
+struct FringeLikelihood{M <: AbstractMatrix, W <: AbstractMatrix, F <: AbstractVector, Tv <: AbstractVector, T <: Real}
+    X::M
+    Wm::W
+    freqs::F
+    times::Tv
+    f0::Float64
+    t0::Float64
+    Wsum::T
+    function FringeLikelihood{M, W, F, Tv, T}(X, Wm, freqs, times, f0, t0, Wsum) where {M, W, F, Tv, T}
+        _check_plane(X, Wm, freqs, times)
+        return new{M, W, F, Tv, T}(X, Wm, freqs, times, f0, t0, Wsum)
+    end
 end
 
-# One cell's detection: the search algorithm's rough peak on the weighted plane
-# in `ws`, polished on the exact matched filter. Called once per (antenna pair,
-# feed pair) cell with the scan's shared axes `ax`.
+FringeLikelihood(X, Wm, freqs, times, f0::Real, t0::Real, Wsum::Real = sum(Wm)) =
+    FringeLikelihood{typeof(X), typeof(Wm), typeof(freqs), typeof(times), real(eltype(X))}(X, Wm, freqs, times, f0, t0, Wsum)
+
+# The likelihood of the channels `rows` alone, its phases referred to `f0`.
+_rows_likelihood(lik::FringeLikelihood, rows, f0, Wsum) =
+    FringeLikelihood(view(lik.X, rows, :), view(lik.Wm, rows, :), view(lik.freqs, rows), lik.times, f0, lik.t0, Wsum)
+
+# One cell's detection: the algorithm's coarse peak, then the MLE from it.
 function _baseline_fringe_search(
-        ws::FringeWorkspace, freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        ax::SearchAxes, opts::FringeSearch, family_cells::Real,
+        ws::FringeWorkspace, lik::FringeLikelihood, ax::SearchAxes, opts::FringeSearch, family_cells::Real,
     )
-    (; X, Wm) = ws
-    _check_plane(X, Wm, freqs, times)
-    peak = _rough_peak(ax.grid, ws.scratch, X, Wm, freqs, times, f0, t0, ax, opts)
-    return _polished_detection(ws, peak, freqs, times, f0, t0, family_cells)
+    start = _coarse_peak(ax.grid, ws.scratch, lik, ax, opts)
+    return _mle_detection(ws.buffers, lik, start, family_cells)
 end
 
-# The detection at the rough `peak`, or the invalid one when there is none. The
-# grid only locates the main lobe; the reported delay, rate, phase and amplitude
-# come from the exact matched filter, referenced to (f0, t0):
-#     Dref = Σ w·V·exp(−2πi[delay·(f−f0) + rate·(t−t0)])
-# so amp = |Dref|/Σw and φ = angle(Dref).
-function _polished_detection(ws::FringeWorkspace, peak, freqs, times, f0, t0, family_cells)
-    isnothing(peak) && return _invalid_detection(real(eltype(ws.X)))
-    (; delay, rate, delay_bin, rate_bin, Wsum) = peak
-    pk = _polish_peak_exact!(ws.polish, ws.X, freqs, times, f0, t0, delay, rate; delay_bin, rate_bin)
-    return _detection(pk.Dref, pk.delay, pk.rate, Wsum, family_cells)
+# The detection at the highest maximum the MLE reaches from the coarse peak's
+# starting delays, or the invalid one without a coarse peak.
+function _mle_detection(buf, lik::FringeLikelihood, start, family_cells::Real)
+    isnothing(start) && return _invalid_detection(typeof(lik.Wsum))
+    (; rate, delay_step, rate_step) = start
+    pk = _mle(buf, lik, (; delay = first(start.delays), rate, delay_step, rate_step))
+    for delay in Iterators.drop(start.delays, 1)
+        alt = _mle(buf, lik, (; delay, rate, delay_step, rate_step))
+        abs2(alt.D) > abs2(pk.D) && (pk = alt)
+    end
+    return _detection(pk.D, pk.delay, pk.rate, lik.Wsum, family_cells)
 end
 
-# The search's rough peak `(; delay, rate, delay_bin, rate_bin, Wsum)` inside
-# the search windows, from which the polish starts, or `nothing` when the cell
-# holds no usable sample or no window cell.
-function _rough_peak(
-        grid::FullGridAxes, s::FullGridScratch, X::AbstractMatrix, Wm::AbstractMatrix,
-        freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        ax::SearchAxes, opts::FringeSearch,
-    )
-    Wsum = _transform!(s, grid, X, Wm, freqs, times, ax)
-    return _plane_peak(s.D, grid, ax, Wsum)
+# The in-window argmax of |D| on the full grid, as `(; delays, rate, delay_step,
+# rate_step)`: `delays` the starting delays the MLE climbs from (here one), the
+# steps the grid's. `nothing` without usable data.
+function _coarse_peak(grid::FullGridAxes, s::FullGridScratch, lik::FringeLikelihood, ax::SearchAxes, opts::FringeSearch)
+    lik.Wsum > 0 || return nothing
+    _transform!(s, grid, lik, ax)
+    return _plane_peak(s.D, grid, ax)
 end
 
-# The largest in-window cell of the transformed plane `D`.
-function _plane_peak(D, grid::FullGridAxes, ax::SearchAxes, Wsum)
-    Wsum > 0 || return nothing
-    kbest = lbest = 0
-    peakabs = -one(Wsum)
+# Grid the plane onto `s.G` and transform it into `s.D`.
+function _transform!(s::FullGridScratch, grid::FullGridAxes, lik::FringeLikelihood, ax::SearchAxes)
+    _grid!(s.G, lik, axes(lik.X, 1), ax.fax.origin, ax.fax, ax.tax)
+    return mul!(s.D, grid.plan, s.G)
+end
+
+function _plane_peak(D, grid::FullGridAxes, ax::SearchAxes)
+    (isempty(grid.delay_bins) || isempty(grid.rate_bins)) && return nothing
+    kbest = first(grid.delay_bins)
+    lbest = first(grid.rate_bins)
+    best = abs2(D[kbest, lbest])
     for l in grid.rate_bins, k in grid.delay_bins
-        a = abs(D[k, l])
-        if a > peakabs
-            peakabs = a
+        a = abs2(D[k, l])
+        if a > best
+            best = a
             kbest = k
             lbest = l
         end
     end
-    peakabs >= 0 || return nothing
-    return (; delay = ax.delays[kbest], rate = ax.rates[lbest], delay_bin = _delay_bin(ax), rate_bin = _rate_bin(ax), Wsum)
+    return (; delays = (ax.delays[kbest],), rate = ax.rates[lbest], delay_step = _delay_bin(ax), rate_step = _rate_bin(ax))
 end
 
-# The matched filter `Σ w·v·cis(−2π[delay·(f−f0) + rate·(t−t0)])` of the weighted
-# plane `X`: the frequency collapse at `delay`, swept at `rate`.
-function _exact_matched_filter(
-        X::AbstractMatrix{C}, freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        delay::Real, rate::Real,
-    ) where {C}
-    _check_coord(X, 2, times)
-    Tt = similar(X, C, (axes(X, 2),))
+# `D` at `(delay, rate)`: the frequency collapse at `delay`, swept at `rate`.
+function _matched_filter(lik::FringeLikelihood, delay::Real, rate::Real)
+    (; X, freqs, times, f0, t0) = lik
+    C = eltype(X)
+    T = real(C)
     cf = similar(X, C, (axes(X, 1),))
-    _collapse_freq!(Tt, cf, X, freqs, f0, delay)
-    return _phase_sum(Tt, times, t0, rate)
-end
-
-# ── Separable evaluation: collapse one axis, then sweep the other ───────────
-#
-# The matched-filter phase is separable, so collapsing the weighted plane `X`
-# along one axis leaves a vector the conjugate coordinate can be swept over in
-# O(length):
-#
-#     S[c] = Σ_t X[c,t]·cis(−2π·ṙ(t−t0))   ⇒  D(τ, ṙ) = Σ_c S[c]·cis(−2π·τ(f_c−f0))
-#     T[t] = Σ_c X[c,t]·cis(−2π·τ(f_c−f0)) ⇒  D(τ, ṙ) = Σ_t T[t]·cis(−2π·ṙ(t−t0))
-#
-# Each collapse is one matrix–vector product. A coordinate-descent step
-# therefore costs one product for the whole axis rather than one per probe,
-# which is what `_polish_peak_exact!` is built on. `_exact_matched_filter` is the
-# frequency collapse followed by its sweep, so the two agree exactly;
-# `_collapse_time!` sums time-major and agrees to float rounding.
-
-# `pt` is scratch for the time phasors.
-function _collapse_time!(S, pt, X::AbstractMatrix{C}, times, t0::Real, rate::Real) where {C}
-    _check_coord(X, 1, S)
-    _check_coord(X, 2, times)
-    T = real(C)
-    for ti in eachindex(pt, times)
-        pt[ti] = _phasor(T, rate, times[ti], t0)
-    end
-    return mul!(S, X, pt)
-end
-
-function _collapse_freq!(Tt, cf, X::AbstractMatrix{C}, freqs, f0::Real, delay::Real) where {C}
-    _check_coord(X, 1, freqs)
-    _check_coord(X, 1, cf)
-    _check_coord(X, 2, Tt)
-    T = real(C)
     for ci in eachindex(cf, freqs)
         cf[ci] = _phasor(T, delay, freqs[ci], f0)
     end
-    return mul!(Tt, transpose(X), cf)
-end
-
-# `Σ_k z[k]·cis(−2π·x·(coord[k] − origin))` — the collapsed cube evaluated at one
-# conjugate coordinate.
-function _phase_sum(z, coord, origin::Real, x::Real)
-    T = real(eltype(z))
-    D = zero(eltype(z))
-    for k in eachindex(z, coord)
-        D += z[k] * _phasor(T, x, coord[k], origin)
+    Tt = transpose(X) * cf
+    D = zero(C)
+    for ti in eachindex(Tt, times)
+        D += Tt[ti] * _phasor(T, rate, times[ti], t0)
     end
     return D
 end
 
-# Refine a coarse (delay, rate) peak by maximizing the exact matched filter
-# |Σ w·V·exp(−2πi[τ(f−f0)+ṙ(t−t0)])| directly, rather than fitting a parabola to
-# the coarse FFT |D|, whose bias grows with the grid cell size. Passes of a
-# per-axis 3-point parabolic step on the exact objective, seeded at the FFT peak
-# cell with a half-bin probe. Each axis is swept on its collapsed vector
-# (`_collapse_time!`/`_collapse_freq!`), so a pass costs two matrix–vector
-# products of the weighted plane rather than one sweep per probe.
-#
-# The passes end once the probe is below 1/256 of the axis's resolution, over
-# which the main lobe is quadratic to well within the noise; the accepted step
-# is the parabola vertex, a continuous estimate, so the achieved resolution is
-# not the bracket width.
-# Optimizing the true objective can only raise |D|, so the refined SNR is at
-# least the on-grid SNR; steps that leave the seed cell or head downhill are
-# rejected, so a coarse grid still seeds it safely. A zero bin leaves that
-# coordinate fixed (a degenerate axis); with both zero the polish reduces to a
-# single exact evaluation. Returns `(delay, rate, Dref)` at the compute
-# precision `real(eltype(X))`. `buf` holds the collapsed vectors `S`, `Tt` and
-# the phasors `cf`, index-matched to `X`'s axes so `_phase_sum`'s
-# `eachindex(z, coord)` checks each against the coordinate it is swept over.
-function _polish_peak_exact!(
-        buf, X, freqs, times, f0, t0, delay0::Real, rate0::Real;
-        delay_bin::Real, rate_bin::Real,
-    )
-    T = real(eltype(X))
-    (; S, Tt, cf) = buf
-    delay, rate = T(delay0), T(rate0)
-    # Per-axis probe half-width, halved each pass until it is below 1/256 of
-    # the axis's resolution (1/span), so the polish ends at the same precision
-    # whatever the grid. The seed is the FFT argmax, so the true peak lies
-    # within ±half a grid bin and probing ±bin/2 brackets it. Where the three
-    # probes are concave the parabolic vertex is taken, else a step toward the
-    # taller side; the step is clamped to one probe width rather than rejected,
-    # since a coarse-grid parabola can overshoot the sinc peak, so the point
-    # always walks toward the peak and only an uphill move is kept. Each axis'
-    # three probes and its center are read off the same collapsed vector, so the
-    # parabola is built from mutually consistent values.
-    hd = T(delay_bin) / 2
-    hr = T(rate_bin) / 2
-    hd_min = T(_finest_probe(freqs))
-    hr_min = T(_finest_probe(times))
-    _collapse_time!(S, Tt, X, times, t0, rate)
-    collapsed_at = rate
-    Dref = _phase_sum(S, freqs, f0, delay)
-    while hd > hd_min || hr > hr_min
-        if hd > hd_min
-            rate == collapsed_at || (_collapse_time!(S, Tt, X, times, t0, rate); collapsed_at = rate)
-            delay, Dref = _polish_step(S, freqs, f0, delay, hd, Dref)
-            hd /= 2
-        end
-        if hr > hr_min
-            _collapse_freq!(Tt, cf, X, freqs, f0, delay)
-            rate, Dref = _polish_step(Tt, times, t0, rate, hr, Dref)
-            hr /= 2
-        end
+# The buffers `_mle` collapses a plane `X` into: the time phasors times
+# `(1, Δt, Δt²)` (`P`) and `Y = X·P`.
+function _mle_buffers(X::AbstractMatrix{C}) where {C}
+    return (; P = similar(X, C, (axes(X, 2), Base.OneTo(3))), Y = similar(X, C, (axes(X, 1), Base.OneTo(3))))
+end
+
+# The buffers of the channels `rows` alone.
+_rows_buffers(buf, rows) = (; buf.P, Y = view(buf.Y, rows, :))
+
+# `D` and its first and second derivatives in `(delay, rate)` at that point, the
+# derivatives in `Float64`: the frequency and time lever arms squared overflow
+# `Float32` in the Hessian's determinant.
+function _filter_derivatives!(buf, lik::FringeLikelihood, delay::Real, rate::Real)
+    (; X, freqs, times, f0, t0) = lik
+    (; P, Y) = buf
+    C = eltype(X)
+    T = real(C)
+    for ti in eachindex(times)
+        p = _phasor(T, rate, times[ti], t0)
+        dt = T(times[ti] - t0)
+        P[ti, 1] = p
+        P[ti, 2] = p * dt
+        P[ti, 3] = p * dt^2
     end
-    return (; delay, rate, Dref)
+    mul!(Y, X, P)
+    D = Dτ = Dττ = Dṙ = Dτṙ = Dṙṙ = zero(C)
+    for ci in eachindex(freqs)
+        e = _phasor(T, delay, freqs[ci], f0)
+        df = T(freqs[ci] - f0)
+        y0 = e * Y[ci, 1]
+        y1 = e * Y[ci, 2]
+        D += y0
+        Dτ += df * y0
+        Dττ += df^2 * y0
+        Dṙ += y1
+        Dτṙ += df * y1
+        Dṙṙ += e * Y[ci, 3]
+    end
+    k1 = -2π * im
+    k2 = -4π^2
+    return D, (k1 * ComplexF64(Dτ), k1 * ComplexF64(Dṙ)), (k2 * ComplexF64(Dττ), k2 * ComplexF64(Dτṙ), k2 * ComplexF64(Dṙṙ))
 end
 
-# The polish's last probe half-width on an axis with coordinates `x`: 1/256 of
-# its resolution.
-_finest_probe(x) = 1 / (256 * (maximum(x) - minimum(x)))
-
-# One polish step of the coordinate `x` swept over the collapsed vector `z`,
-# probing `±h`: the moved coordinate and its matched filter when the move is
-# uphill, else `x` and `D`.
-function _polish_step(z, coord, origin, x, h, D)
-    b0 = abs(_phase_sum(z, coord, origin, x))
-    am = abs(_phase_sum(z, coord, origin, x - h))
-    ap = abs(_phase_sum(z, coord, origin, x + h))
-    δ = _probe_step(am, b0, ap, h)
-    iszero(δ) && return x, D
-    Dn = _phase_sum(z, coord, origin, x + δ)
-    return abs(Dn) >= b0 ? (x + δ, Dn) : (x, D)
+# Newton's step for `|D|²` over the free coordinates, `Inf`-scaled along the
+# gradient where the Hessian is not negative definite (the caller's trust region
+# then caps it).
+function _newton_step(D, (Dτ, Dṙ), (Dττ, Dτṙ, Dṙṙ), free_delay::Bool, free_rate::Bool)
+    gτ = 2 * real(conj(D) * Dτ)
+    gṙ = 2 * real(conj(D) * Dṙ)
+    hττ = 2 * real(conj(Dτ) * Dτ + conj(D) * Dττ)
+    hτṙ = 2 * real(conj(Dτ) * Dṙ + conj(D) * Dτṙ)
+    hṙṙ = 2 * real(conj(Dṙ) * Dṙ + conj(D) * Dṙṙ)
+    uphill(g) = iszero(g) ? 0.0 : copysign(Inf, g)
+    if free_delay && free_rate
+        det = hττ * hṙṙ - hτṙ^2
+        (hττ < 0 && det > 0) || return uphill(gτ), uphill(gṙ)
+        return (hτṙ * gṙ - hṙṙ * gτ) / det, (hτṙ * gτ - hττ * gṙ) / det
+    elseif free_delay
+        return hττ < 0 ? -gτ / hττ : uphill(gτ), 0.0
+    else
+        return 0.0, hṙṙ < 0 ? -gṙ / hṙṙ : uphill(gṙ)
+    end
 end
 
-# The polish's step from probes `am, b0, ap` at `−h, 0, +h`: the parabola vertex
-# where they are concave, else `h` toward the taller side.
-function _probe_step(am, b0, ap, h)
-    den = am - 2 * b0 + ap
-    den < 0 && return clamp(h * (am - ap) / (2 * den), -h, h)
-    return ap > am ? h : am > ap ? -h : zero(h)
-end
+const _MLE_MAX_ITERATIONS = 30
 
-# 3-point quadratic vertex offset (in bins) given neighbor magnitudes `ym, y0,
-# yp` straddling the peak `y0`. Returns 0 if the curvature is non-concave.
-function _quad_offset(ym::Real, y0::Real, yp::Real)
-    denom = ym - 2y0 + yp
-    denom < 0 || return zero(denom)
-    δ = (ym - yp) / (2 * denom)
-    return clamp(δ, -one(δ) / 2, one(δ) / 2)
+# The maximum of `|D|²` near `start` by Newton's method, as `(; delay, rate,
+# D)` at the plane's compute precision. A coordinate with zero step is held
+# fixed. Each step is capped to the trust region, which starts at one grid step
+# per axis (the coarse peak lies within half a step of the maximum) and halves
+# on a step that does not raise `|D|`; iteration ends after a step below 1e-4 of
+# a grid step, under the compute precision's own resolution of the peak.
+function _mle(buf, lik::FringeLikelihood, start)
+    T = real(eltype(lik.X))
+    τ, ṙ = Float64(start.delay), Float64(start.rate)
+    free_delay, free_rate = start.delay_step > 0, start.rate_step > 0
+    D, d1, d2 = _filter_derivatives!(buf, lik, τ, ṙ)
+    hτ, hṙ = Float64(start.delay_step), Float64(start.rate_step)
+    tolτ, tolṙ = 1.0e-4 * hτ, 1.0e-4 * hṙ
+    for _ in 1:_MLE_MAX_ITERATIONS
+        (free_delay || free_rate) || break
+        δτ, δṙ = _newton_step(D, d1, d2, free_delay, free_rate)
+        δτ = clamp(δτ, -hτ, hτ)
+        δṙ = clamp(δṙ, -hṙ, hṙ)
+        Dn, d1n, d2n = _filter_derivatives!(buf, lik, τ + δτ, ṙ + δṙ)
+        if abs2(Dn) >= abs2(D)
+            τ += δτ
+            ṙ += δṙ
+            D, d1, d2 = Dn, d1n, d2n
+        else
+            hτ = abs(δτ) / 2
+            hṙ = abs(δṙ) / 2
+        end
+        (abs(δτ) <= tolτ && abs(δṙ) <= tolṙ) && break
+    end
+    return (; delay = T(τ), rate = T(ṙ), D)
 end
-
-_wrap(i::Int, n::Int) = mod(i - 1, n) + 1
 
 # Window test; a degenerate axis (single sample) always passes (its conjugate
 # coordinate is identically 0).
@@ -700,11 +680,11 @@ the true one by up to half a cell.
 
 How finely the lobe must be sampled depends on what it is competing against.
 Contiguous channels put a single lobe in the delay window, and scalloping costs
-only accuracy — which `_polish_peak_exact!` then recovers off-grid. Channels
+only accuracy — which `_mle` then recovers off-grid. Channels
 gathered into separated bands put a comb of alias lobes beside it, spaced by the
 reciprocal of the band-origin spacing, and a scalloped main lobe can be reported
-below one of them; the polish cannot undo that, because it refines whichever
-lobe it was seeded in. The comb's density tracks `sparsity` — the common grid's
+below one of them; the MLE cannot undo that, because it climbs whichever
+lobe it starts in. The comb's density tracks `sparsity` — the common grid's
 size over the real channel count, the same quantity `_resolve_algorithm` reads
 to hand a very gapped axis to [`HierarchicalMBD`](@ref) — so the sampling
 requirement tracks it too.
@@ -885,118 +865,63 @@ function _stage2_plane!(w::MBDScratch, mx::MBDAxes, sj::Int)
     return w.Dc
 end
 
-# One (MBD row, rate col) value of the stage-2 sum for an arbitrary SBD row —
-# the direct nfreqgroup-term sum, matching the FFT's index phase exactly. Used for
-# quad refinement along the SBD axis without rebuilding whole planes.
-function _stage2_value(w::MBDScratch, mx::MBDAxes, sj::Int, m::Int, rj::Int)
-    T = real(eltype(w.stage1))
-    acc = zero(eltype(w.stage1))
-    ph = -2π * (m - 1) / mx.nbc_pad
-    for b in axes(w.stage1, 3)
-        acc += w.stage1[sj, rj, b] * cis(T(ph * (mx.bc_bin[b] - 1)))
-    end
-    return acc
-end
-
-# The hierarchical search: per-band FFTs, then an FFT across band origins, with
-# the multi-band delay ambiguity resolved on the exact matched filter. Returns
-# the same peak tuple as the full-grid `_rough_peak`.
-function _rough_peak(
-        mx::MBDAxes, w::MBDScratch, X::AbstractMatrix{C}, Wm::AbstractMatrix,
-        freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        ax::SearchAxes, opts::FringeSearch,
-    ) where {C}
-    T = real(C)
-    tax = ax.tax
+# The hierarchical search's coarse peak: per-band FFTs, then an FFT across band
+# origins, and the in-window argmax over the resulting (SBD, MBD, rate) cells.
+# Its starting delays are the multi-band delay's branches near the SBD, which
+# the MLE then decides between.
+function _coarse_peak(mx::MBDAxes, w::MBDScratch, lik::FringeLikelihood, ax::SearchAxes, opts::FringeSearch)
+    lik.Wsum > 0 || return nothing
 
     # Stage 1: per band, grid + 2-D FFT (in-band delay × rate); keep the windowed
     # (SBD row, rate col) block.
-    Wsum = zero(T)
     for bi in eachindex(mx.freqgroups)
-        Wsum = _grid!(w.Gb, X, Wm, freqs, times, mx.freqgroups[bi], mx.f_lo[bi], ax.fax, tax, Wsum)
+        _grid!(w.Gb, lik, mx.freqgroups[bi], mx.f_lo[bi], ax.fax, ax.tax)
         mul!(w.Db, mx.planb, w.Gb)
         for (rj, l) in zip(axes(w.stage1, 2), mx.rate_idx),
                 (sj, k) in zip(axes(w.stage1, 1), mx.sbd_idx)
             w.stage1[sj, rj, bi] = w.Db[k, l]
         end
     end
-    Wsum > 0 || return nothing
 
-    # Stage 2: scan the (SBD, MBD, rate) cube for the windowed peak.
-    nsbd, nrw = size(w.stage1, 1), size(w.stage1, 2)
-    nbc = mx.nbc_pad
+    # Stage 2: the windowed argmax over the (SBD, MBD, rate) cube.
     A = mx.ambig
     lo, hi = opts.delay_window
-    peak2 = -one(T)
+    best = -one(typeof(lik.Wsum))
     ps = pm = pr = 0
-    half_row = mx.sbd_bin / 2
     for sj in eachindex(mx.sbd_val)
         Dc = _stage2_plane!(w, mx, sj)
         sv = mx.sbd_val[sj]
         for rj in mx.rate_scan, m in axes(Dc, 1)
             a2 = abs2(Dc[m, rj])
-            a2 > peak2 || continue
-            # Total-delay candidate: the MBD unfolded to the branch nearest this
-            # SBD row. A cell is the matched filter at that delay only when the
-            # delay lies in this row; where the ambiguity A exceeds the in-band
-            # resolution, the nearest branch can sit far down the row's in-band
-            # response. Only in-row, in-window delays compete.
-            du = mx.mbd[m] + A * round((sv - mx.mbd[m]) / A)
-            (abs(du - sv) <= half_row && lo <= du <= hi) || continue
-            peak2 = a2
-            ps = sj
-            pm = m
-            pr = rj
+            a2 > best || continue
+            # A cell is the matched filter at its total delay (the MBD unfolded to
+            # the branch nearest this SBD row) only when that delay lies in the
+            # row; where A exceeds the in-band resolution the nearest branch can
+            # sit far down the row's in-band response.
+            du = _unfold(mx.mbd[m], sv, A)
+            (abs(du - sv) <= mx.sbd_bin / 2 && lo <= du <= hi) || continue
+            best = a2
+            ps, pm, pr = sj, m, rj
         end
     end
-    peak2 >= 0 || return nothing
-    peak = sqrt(peak2)
+    best >= 0 || return nothing
+    delays = _branches(mx.mbd[pm], mx.sbd_val[ps], A, mx.sbd_bin, lo, hi)
+    return (; delays, rate = mx.rate_val[pr], delay_step = mx.mbd_bin, rate_step = _rate_bin(ax))
+end
 
-    # Refinement. Rebuild the winning plane (the loop reused the buffers), then
-    # quad-refine MBD (periodic → wrapped neighbors), rate, and SBD.
-    Dc = _stage2_plane!(w, mx, ps)
-    mbd_ref = mx.mbd[pm]
-    rate_ref = mx.rate_val[pr]
-    sbd_ref = mx.sbd_val[ps]
-    rate_bin = _rate_bin(ax)
-    ym = abs(Dc[_wrap(pm - 1, nbc), pr])
-    yp = abs(Dc[_wrap(pm + 1, nbc), pr])
-    mbd_ref += _quad_offset(ym, peak, yp) * mx.mbd_bin
-    if !tax.degenerate && 1 < pr < nrw
-        rate_ref += _quad_offset(abs(Dc[pm, pr - 1]), peak, abs(Dc[pm, pr + 1])) * rate_bin
-    end
-    if 1 < ps < nsbd
-        ym = abs(_stage2_value(w, mx, ps - 1, pm, pr))
-        yp = abs(_stage2_value(w, mx, ps + 1, pm, pr))
-        sbd_ref += _quad_offset(ym, peak, yp) * mx.sbd_bin
-    end
+# The total delay `mbd + k·A` nearest the single-band delay `sbd`.
+_unfold(mbd, sbd, A) = mbd + A * round((sbd - mbd) / A)
 
-    # Ambiguity arbitration: candidate total delays mbd_ref + k·A near the SBD
-    # estimate (within ±1.5 SBD bins, inside the window), decided by the exact
-    # matched filter — it sees the true in-band slope, which is what separates
-    # the aliases. Usually one candidate (A ≫ sbd_bin); a handful otherwise.
-    half = 1.5 * mx.sbd_bin
-    kmin = ceil(Int, (max(lo, sbd_ref - half) - mbd_ref) / A)
-    kmax = floor(Int, (min(hi, sbd_ref + half) - mbd_ref) / A)
-    if kmin > kmax
-        kmin = kmax = round(Int, (clamp(sbd_ref, lo, hi) - mbd_ref) / A)
-    end
-    delay = mbd_ref + kmin * A
-    if kmax > kmin
-        best = -one(T)
-        for k in kmin:kmax
-            d = mbd_ref + k * A
-            a = abs(_exact_matched_filter(X, freqs, times, f0, t0, d, rate_ref))
-            if a > best
-                best = a
-                delay = d
-            end
-        end
-    end
-
-    # The exact-filter polish then re-centers any residual left by the Δbc-grid
-    # quantization and refines the rate off the biased stage-2 grid.
-    return (; delay, rate = rate_ref, delay_bin = mx.mbd_bin, rate_bin, Wsum)
+# The branches `mbd + k·A` within 2 SBD bins of `sbd` (the grid's SBD, up to
+# half a bin off) and inside the window, else the one nearest `sbd`. The exact
+# matched filter sees the in-band slope that separates them. Usually one
+# (`A ≫ sbd_bin`).
+function _branches(mbd, sbd, A, sbd_bin, lo, hi)
+    half = 2 * sbd_bin
+    kmin = ceil(Int, (max(lo, sbd - half) - mbd) / A)
+    kmax = floor(Int, (min(hi, sbd + half) - mbd) / A)
+    kmin > kmax && (kmin = kmax = round(Int, (clamp(sbd, lo, hi) - mbd) / A))
+    return mbd .+ A .* (kmin:kmax)
 end
 
 # ── False-fringe statistics + the delay–rate map extractor ─────────────────────
@@ -1102,25 +1027,24 @@ _snr_map(snr, delays, rates) = DimArray(snr, (FringeDelay(_ascending(delays)), F
 _map_axes(ax::SearchAxes{<:Any, <:FullGridAxes}, freqs, times, opts) = ax
 _map_axes(ax::SearchAxes{T}, freqs, times, opts) where {T} = _search_axes(freqs, times, opts, complex(T), FullGrid())
 
-# The delay–rate map of the weighted plane `(X, Wm)` and its detection, `pfa`
-# over `ncells` trials. The map is always the full grid — the complete sidelobe
-# and alias structure is the point of the diagnostic — while the detection is
-# that of `opts.algorithm`, read off the map's own plane when that is the full
-# grid. On a hierarchical axis the full-grid plane costs far more than the search.
-function _fringe_map(X, Wm, freqs, times, f0, t0, opts::FringeSearch, ncells::Real)
+# The delay–rate map of `lik` and its detection, `pfa` over `ncells` trials. The
+# map is always the full grid — the complete sidelobe and alias structure is the
+# point of the diagnostic — while the detection is that of `opts.algorithm`, its
+# coarse peak read off the map's own plane when that is the full grid. On a
+# hierarchical axis the full-grid plane costs far more than the search.
+function _fringe_map(lik::FringeLikelihood, opts::FringeSearch, ncells::Real)
+    (; X, Wm, freqs, times, Wsum) = lik
     T = real(eltype(X))
-    _check_plane(X, Wm, freqs, times)
     ax = _search_axes(freqs, times, opts, eltype(X))
     axf = _map_axes(ax, freqs, times, opts)
     ws = FringeWorkspace(X, Wm, X -> scratch(axf.grid, axf, X))
-    Wsum = _transform!(ws.scratch, axf.grid, X, Wm, freqs, times, axf)
     Wsum > 0 || return FringeSearchMap(_snr_map(zeros(T, 0, 0), T[], T[]), _invalid_detection(T), ncells, NaN)
+    _transform!(ws.scratch, axf.grid, lik, axf)
     delay_bins = sort(axf.grid.delay_bins; by = k -> axf.delays[k])
     rate_bins = sort(axf.grid.rate_bins; by = l -> axf.rates[l])
     snr = abs.(view(ws.scratch.D, delay_bins, rate_bins)) .* inv(sqrt(Wsum))
     snrmap = _snr_map(snr, axf.delays[delay_bins], axf.rates[rate_bins])
-    peak = ax === axf ? _plane_peak(ws.scratch.D, axf.grid, axf, Wsum) :
-        _rough_peak(ax.grid, scratch(ax.grid, ax, X), X, Wm, freqs, times, f0, t0, ax, opts)
-    det = _polished_detection(ws, peak, freqs, times, f0, t0, ncells)
+    start = ax === axf ? _plane_peak(ws.scratch.D, axf.grid, axf) : _coarse_peak(ax.grid, scratch(ax.grid, ax, X), lik, ax, opts)
+    det = _mle_detection(ws.buffers, lik, start, ncells)
     return FringeSearchMap(snrmap, det, ncells, fringe_pfa(det.snr, ncells))
 end

@@ -474,8 +474,9 @@ end
     ws = FR.FringeWorkspace(weigh(V32, W32, F)..., X -> FR.scratch(ax.grid, ax, X))
     @test eltype(ws.scratch.G) === ComplexF32
     @test eltype(ws.scratch.D) === ComplexF32
-    @test eltype(ws.polish.S) === ComplexF32
-    det = @inferred FR._baseline_fringe_search(ws, freqs, times, f0, t0, ax, FR.FringeSearch(), 1.0)
+    @test eltype(ws.buffers.Y) === ComplexF32
+    lik = FR.FringeLikelihood(ws.X, ws.Wm, freqs, times, f0, t0)
+    det = @inferred FR._baseline_fringe_search(ws, lik, ax, FR.FringeSearch(), 1.0)
     @test det isa FR.Detection{Float32}
 
     @test det.valid
@@ -500,8 +501,9 @@ end
     wsm = FR.FringeWorkspace(weigh(Vm32, Wm32, falses(size(Vm32)))..., X -> FR.scratch(axm.grid, axm, X))
     @test wsm.scratch isa FR.MBDScratch
     @test eltype(wsm.scratch.Gb) === ComplexF32 && eltype(wsm.scratch.stage1) === ComplexF32
-    detm = @inferred FR._baseline_fringe_search(wsm, freqs_m, times, f0m, t0, axm, mbd, 1.0)
-    @test @allocated(FR._baseline_fringe_search(wsm, freqs_m, times, f0m, t0, axm, mbd, 1.0)) < sizeof(wsm.X)
+    likm = FR.FringeLikelihood(wsm.X, wsm.Wm, freqs_m, times, f0m, t0)
+    detm = @inferred FR._baseline_fringe_search(wsm, likm, axm, mbd, 1.0)
+    @test @allocated(FR._baseline_fringe_search(wsm, likm, axm, mbd, 1.0)) < sizeof(wsm.X)
     @test detm isa FR.Detection{Float32}
     @test detm.valid
     @test isapprox(detm.delay, 137.3e-9; atol = 5.0f-9)
@@ -510,14 +512,10 @@ end
     # eltype or the precision of the coordinates passed in.
     X32, _ = @inferred weigh(V32, W32, F)
     @test first(weigh(V32, Float64.(W32), F)) == X32
-    @test @inferred(FR._exact_matched_filter(X32, freqs, times, f0, t0, τ_true, ṙ_true)) isa ComplexF32
-    @test @inferred(FR._phase_sum(V32[:, 1], freqs, f0, τ_true)) isa ComplexF32
-    pk = @inferred FR._polish_peak_exact!(
-        ws.polish, X32, freqs, times, f0, t0, τ_true, ṙ_true;
-        delay_bin = 1.0e-9, rate_bin = 1.0e-3,
-    )
-    @test pk.delay isa Float32 && pk.rate isa Float32
-    @test @inferred(FR._stage2_value(wsm.scratch, axm.grid, 1, 1, 1)) isa ComplexF32
+    lik32 = FR.FringeLikelihood(X32, W32, freqs, times, f0, t0)
+    @test @inferred(FR._matched_filter(lik32, τ_true, ṙ_true)) isa ComplexF32
+    pk = @inferred FR._mle(ws.buffers, lik32, (; delay = τ_true, rate = ṙ_true, delay_step = 1.0e-9, rate_step = 1.0e-3))
+    @test pk.delay isa Float32 && pk.rate isa Float32 && pk.D isa ComplexF32
 
     # The weighted plane holds w·v and w at usable samples and zero at the rest:
     # flagged, zero or negative weight, non-finite visibility or weight.
@@ -536,8 +534,35 @@ end
     @test typeof(empty32) === typeof(m32)
     @test !empty32.detection.valid
 
-    @test_throws "coordinate vector" FR._exact_matched_filter(X32, freqs[2:end], times, f0, t0, τ_true, ṙ_true)
-    @test_throws "coordinate vector" FR._exact_matched_filter(X32, freqs, times[2:end], f0, t0, τ_true, ṙ_true)
+    @test_throws "coordinate vector" FR.FringeLikelihood(X32, W32, freqs[2:end], times, f0, t0)
+    @test_throws "coordinate vector" FR.FringeLikelihood(X32, W32, freqs, times[2:end], f0, t0)
+end
+
+@testset "MLE from a coarse peak" begin
+    nchan, nt = 64, 40
+    freqs = 43.0e9 .+ (0:(nchan - 1)) .* 0.5e6
+    times = collect((0:(nt - 1)) .* 2.0)
+    f0, t0 = mean(freqs), mean(times)
+    τ, ṙ = 37.3e-9, 0.0123
+    X, Wm = weighted_plane(inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = 0.4), ones(nchan, nt))
+    lik = FR.FringeLikelihood(X, Wm, freqs, times, f0, t0)
+    buf = FR._mle_buffers(X)
+    dstep, rstep = 1 / (2 * nchan * 0.5e6), 1 / (2 * nt * 2.0)
+    # From anywhere within half a grid step, the maximum and its exact filter.
+    for (a, b) in ((0.4, 0.4), (-0.4, 0.3), (0.0, -0.45))
+        start = (; delay = τ + a * dstep, rate = ṙ + b * rstep, delay_step = dstep, rate_step = rstep)
+        pk = FR._mle(buf, lik, start)
+        @test abs(pk.delay - τ) < 1.0e-4 * dstep && abs(pk.rate - ṙ) < 1.0e-4 * rstep
+        @test abs(pk.D) / lik.Wsum ≈ 1 rtol = 1.0e-8
+        @test angle(pk.D) ≈ 0.4 atol = 1.0e-6
+    end
+    # A zero step holds that coordinate.
+    held = FR._mle(buf, lik, (; delay = τ + 0.3dstep, rate = ṙ + 0.2rstep, delay_step = dstep, rate_step = 0.0))
+    @test held.rate == ṙ + 0.2rstep
+    mle_allocations(buf, lik, start) = @allocated FR._mle(buf, lik, start)
+    start = (; delay = τ, rate = ṙ, delay_step = dstep, rate_step = rstep)
+    mle_allocations(buf, lik, start)
+    @test mle_allocations(buf, lik, start) == 0
 end
 
 @testset "Search algorithm choice" begin
@@ -640,9 +665,10 @@ end
     @inferred FR._gather_cell!(X, Wm, gc, j12, 3)
     ax = FR._search_axes(gc.freqs, gc.times, FR.FringeSearch(), ComplexF32)
     ws = @inferred FR.FringeWorkspace(gc, X -> FR.scratch(ax.grid, ax, X))
-    @inferred FR._baseline_fringe_search(ws, gc.freqs, gc.times, geom.f0, geom.t0, ax, FR.FringeSearch(), 1.0)
+    lik = FR.FringeLikelihood(ws.X, ws.Wm, gc.freqs, gc.times, geom.f0, geom.t0)
+    @inferred FR._baseline_fringe_search(ws, lik, ax, FR.FringeSearch(), 1.0)
     # A cell's gather and search run in its task's workspace: neither copies the plane.
-    search_cell() = FR._baseline_fringe_search(ws, gc.freqs, gc.times, geom.f0, geom.t0, ax, FR.FringeSearch(), 1.0)
+    search_cell() = FR._baseline_fringe_search(ws, lik, ax, FR.FringeSearch(), 1.0)
     gather_cell() = FR._gather_cell!(ws.X, ws.Wm, gc, j12, 3)
     gather_cell(); search_cell()
     @test @allocated(gather_cell()) < sizeof(ws.X)

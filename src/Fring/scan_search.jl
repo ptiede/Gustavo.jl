@@ -126,7 +126,7 @@ Returns a `DimStack` over `AntennaPair × FeedPair` whose layers are the seven
 With `params.readout = PerSpectralWindow()` it also holds `:window_delay`,
 `:window_phase`, `:window_amp` and `:window_snr` over `AntennaPair × FeedPair ×
 SpectralWindow` (the lookup holds the window names): each window measured at
-the cell's joint peak, its delay polished within the window from the joint
+the cell's joint peak, its delay refined within the window from the joint
 delay at the joint rate, its phase referred to the window's mean frequency and
 `t0`. A window is `NaN` where the cell is not `valid` or the window holds no
 usable sample.
@@ -142,18 +142,18 @@ function search_scan(
     )
     C = eltype(first(first(gc.layers)))
     ax = _search_axes(gc.freqs, gc.times, params, C)
-    stack = _measure_cells(gc, windows, Float64(t0), executor, X -> scratch(ax.grid, ax, X)) do ws, j, q
-        _baseline_fringe_search(ws, gc.freqs, gc.times, geom.f0, Float64(t0), ax, params, family_cells)
+    stack = _measure_cells(gc, windows, geom.f0, t0, executor, X -> scratch(ax.grid, ax, X)) do ws, lik, j, q
+        _baseline_fringe_search(ws, lik, ax, params, family_cells)
     end
     _warn_edge_peaks(stack, params, ax)
     return stack
 end
 
-# Every cross cell of `gc` measured by `measure(workspace, j, q) -> Detection`
-# on its weighted plane, and read out over `windows` at that detection: the
-# stack `search_scan` documents. Each task holds one workspace, its scratch
-# `scratch_of(X)`.
-function _measure_cells(measure, gc::GroupCells, windows, t0::Float64, executor, scratch_of)
+# Every cross cell of `gc` measured by `measure(workspace, likelihood, j, q) ->
+# Detection`, the likelihood's phases referred to `(f0, t0)`, and read out over
+# `windows` at that detection: the stack `search_scan` documents. Each task
+# holds one workspace, its scratch `scratch_of(X)`.
+function _measure_cells(measure, gc::GroupCells, windows, f0::Real, t0::Real, executor, scratch_of)
     C = eltype(first(first(gc.layers)))
     T = real(C)
     dims = (_antenna_pair_dim(gc.antenna_pairs), FeedPair(gc.feeds))
@@ -174,9 +174,10 @@ function _measure_cells(measure, gc::GroupCells, windows, t0::Float64, executor,
         j, q = Tuple(I)
         ws = workspace[]
         _gather_cell!(ws.X, ws.Wm, gc, j, q)
-        det = measure(ws, j, q)
+        lik = FringeLikelihood(ws.X, ws.Wm, gc.freqs, gc.times, f0, t0)
+        det = measure(ws, lik, j, q)
         scube[AntennaPair(j), FeedPair(q)] = det
-        _read_windows!(wcube, windows, det, ws, gc, t0, j, q)
+        _read_windows!(wcube, windows, det, ws.buffers, lik, j, q)
     end
     isnothing(windows) && return scube
     return DimensionalData.DimStack((; DimensionalData.layers(scube)..., wcube...))
@@ -187,7 +188,8 @@ end
 # spectral window of `geom`, in its window order, holding the window's `name`,
 # its `rows` in the gathered plane, its `channels` as positions in
 # `geom.channel_freqs`, the mean `f0` and RMS spread `freq_rms` of its channel
-# frequencies (Hz), and the `delay_bin` its delay is polished over.
+# frequencies (Hz), and the `delay_bin` (one resolution element) its delay is
+# refined within.
 _readout_windows(::GlobalFrequency, gc, geom) = nothing
 
 function _readout_windows(::PerSpectralWindow, gc, geom::DataGeometry)
@@ -236,29 +238,24 @@ function _window_layers(windows, dims, ::Type{T}) where {T}
     return (; window_delay = layer(), window_phase = layer(), window_amp = layer(), window_snr = layer())
 end
 
-# Read the cell `(j, q)` gathered in `ws` out over each window at the point
-# `det` (`valid`, `delay`, `rate`): per window, the delay polished on the
-# window's channels from `det.delay` at `det.rate`, and the matched filter
-# there, referred to the window's `f0` and the epoch `t0`.
-_read_windows!(::Nothing, windows, det, ws, gc, t0, j, q) = nothing
+# Read cell `(j, q)`, its likelihood `lik`, out over each window at the point
+# `det` (`valid`, `delay`, `rate`): per window, the MLE of the delay on the
+# window's channels from `det.delay` at `det.rate`, referred to the window's
+# `f0` and `lik.t0`.
+_read_windows!(::Nothing, windows, det, buf, lik, j, q) = nothing
 
-function _read_windows!(out::NamedTuple, windows, det, ws::FringeWorkspace, gc, t0, j, q)
+function _read_windows!(out::NamedTuple, windows, det, buf, lik::FringeLikelihood, j, q)
     det.valid || return nothing
-    (; X, Wm, polish) = ws
     for (w, win) in pairs(windows)
-        rows = win.rows
-        Wsum = _rows_sum(Wm, rows)
-        Wsum > 0 || continue
-        buf = (; S = view(polish.S, rows), polish.Tt, cf = view(polish.cf, rows))
-        pk = _polish_peak_exact!(
-            buf, view(X, rows, :), view(gc.freqs, rows), gc.times, win.f0, t0, det.delay, det.rate;
-            delay_bin = win.delay_bin, rate_bin = 0,
-        )
+        wlik = _rows_likelihood(lik, win.rows, win.f0, _rows_sum(lik.Wm, win.rows))
+        wlik.Wsum > 0 || continue
+        start = (; det.delay, det.rate, delay_step = win.delay_bin, rate_step = 0)
+        pk = _mle(_rows_buffers(buf, win.rows), wlik, start)
         cell = (AntennaPair(j), FeedPair(q), SpectralWindow(w))
         out.window_delay[cell...] = pk.delay
-        out.window_phase[cell...] = angle(pk.Dref)
-        out.window_amp[cell...] = abs(pk.Dref) / Wsum
-        out.window_snr[cell...] = abs(pk.Dref) / sqrt(Wsum)
+        out.window_phase[cell...] = angle(pk.D)
+        out.window_amp[cell...] = abs(pk.D) / wlik.Wsum
+        out.window_snr[cell...] = abs(pk.D) / sqrt(wlik.Wsum)
     end
     return nothing
 end

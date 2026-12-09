@@ -230,6 +230,18 @@
         @test ms.ncells == metadata(scan_det).search_cells
         @test ms.ncells < m.ncells && ms.pfa <= m.pfa
         @test_throws UndefKeywordError FP.fringe_search_map(FP.FringeSearch(), ps; baseline = pair)
+
+        # A single Measurement Set: one spectral window searched on its own.
+        window = first(values(ps))
+        wdet = only(fit(FP.FringeSearch(), window))
+        mwin = FP.fringe_search_map(wdet, window)
+        wpair, wfeeds = labels(mwin)[2:3]
+        @test mwin.detection.snr ≈ maximum(wdet.snr) rtol = 1.0e-6
+        @test mwin.ncells == metadata(wdet).ncells
+        mfs = FP.fringe_search_map(FP.FringeSearch(), window; baseline = wpair, feeds = wfeeds)
+        @test parent(mfs.snr) == parent(mwin.snr)
+        @test mfs.ncells == metadata(wdet).search_cells
+        @test_throws "pass every spectral window" FP.fringe_search_map(scan_det, window)
     end
 
     @testset "fringe_search_map after a hierarchical (MBD) search" begin

@@ -3,9 +3,6 @@
 # A correction modifies the layers of the Measurement Set it is handed and
 # returns it, as an `f!` function does.
 
-_one_member(ms::XRadio.MeasurementSet) =
-    XRadio.ProcessingSet(OrderedDict{Symbol, XRadio.MeasurementSet}(:ms => ms))
-
 # The interval every time sample integrates over, from the time coordinate's
 # `integration_time`; `nothing` when the Measurement Set does not state it.
 function _time_span(ms::XRadio.MeasurementSet)

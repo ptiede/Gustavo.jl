@@ -243,8 +243,7 @@ after = baseline_spectra(average(calibrate(fr, g; flag_bad = false, apply_flags 
 series(angle.(after.visibility[Ti = 1, FeedPair = At((1, 1))]))
 ```
 """
-baseline_spectra(ms::XRadio.MeasurementSet) =
-    baseline_spectra(XRadio.ProcessingSet(OrderedDict{Symbol, XRadio.MeasurementSet}(:ms => ms)))
+baseline_spectra(ms::XRadio.MeasurementSet) = baseline_spectra(_one_member(ms))
 
 function baseline_spectra(ps::XRadio.ProcessingSet)
     isempty(ps) && throw(ArgumentError("the processing set holds no Measurement Sets"))
@@ -439,8 +438,9 @@ end
     fringe_search_map(det, group; baseline = nothing, feeds = nothing) -> FringeSearchMap
     fringe_search_map(search::FringeSearch, group; baseline, feeds) -> FringeSearchMap
 
-The delay–rate search surface of one cross baseline of `group`, one scan
-(`groupby(ps, ByScan())`): the matched-filter plane in SNR units over the
+The delay–rate search surface of one cross baseline of `group`, one scan: a
+`ProcessingSet` of its spectral windows (`groupby(ps, ByScan())`) or a single
+`MeasurementSet`. It is the matched-filter plane in SNR units over the
 search windows, beside the refined peak. A real fringe is a single sharp peak
 far above the sidelobes (`pfa ≪ 1`); a false fringe barely clears them.
 
@@ -453,8 +453,8 @@ the search of `group`'s scan: the map reruns that search with the same
 cell in `det` that matches the other. The map's `pfa` is over the scan's search
 family, as `det` records it, so it compares with `det.pfa` and
 `Stationization.pfa_max`. It reproduces the recorded detection only for the
-data that was searched: pass the group with the same flags, weights and
-corrections.
+data that was searched: pass the group with the same spectral windows, flags,
+weights and corrections.
 
 From a `FringeSearch`, no prior search is needed: the named cell alone is
 gathered and searched, and both keywords are required. The map's `pfa` is over
@@ -469,6 +469,12 @@ function fringe_search_map(
     meta = DimensionalData.metadata(det)
     scan = _group_scan(group)
     scan == meta.scan || throw(ArgumentError("the detections are of scan $(meta.scan), the group of scan $scan"))
+    DataGeometry(group).channel_freqs == meta.geom.channel_freqs || throw(
+        ArgumentError(
+            "the group's channels are not the $(length(meta.geom.channel_freqs)) the detections of scan " *
+                "$scan searched; pass every spectral window the search was given",
+        ),
+    )
     baseline, feeds = _strongest_cell(det, baseline, feeds)
     return _cell_map(meta.search, group, meta.geom, meta.ncells, baseline, feeds)
 end
@@ -477,6 +483,11 @@ function fringe_search_map(search::FringeSearch, group::XRadio.ProcessingSet; ba
     geom = DataGeometry(group)
     return _cell_map(search, group, geom, nothing, baseline, feeds)
 end
+
+fringe_search_map(det::AbstractDimStack, ms::XRadio.MeasurementSet; kwargs...) =
+    fringe_search_map(det, _one_member(ms); kwargs...)
+fringe_search_map(search::FringeSearch, ms::XRadio.MeasurementSet; kwargs...) =
+    fringe_search_map(search, _one_member(ms); kwargs...)
 
 # The map of the cell `(baseline, feeds)` of `group`, `pfa` over `ncells`
 # trials (`nothing`: that one search's cells).
@@ -489,11 +500,9 @@ function _cell_map(search::FringeSearch, group, geom::DataGeometry, ncells, base
     )
     q = findfirst(==(feeds), gc.feeds)
     isnothing(q) && throw(ArgumentError("scan $scan holds no feed pair $(feeds); it holds $(join(gc.feeds, ", "))"))
-    X, Wm = _plane_buffers(gc)
-    _gather_cell!(X, Wm, gc, j, q)
-    epoch = sum(gc.times) / length(gc.times)
-    cells = something(ncells, _search_cells(gc.freqs, gc.times, search))
-    m = _fringe_map(X, Wm, gc.freqs, gc.times, geom.f0, epoch, search, cells)
+    X, Wm = _gather_cell!(_plane_buffers(gc)..., gc, j, q)
+    lik = FringeLikelihood(X, Wm, gc.freqs, gc.times, geom.f0, sum(gc.times) / length(gc.times))
+    m = _fringe_map(lik, search, something(ncells, _search_cells(gc.freqs, gc.times, search)))
     refdims = (
         _scan_dim([scan]), _antenna_pair_dim([gc.antenna_pairs[j]]),
         FeedPair(DimensionalData.Lookups.Categorical([gc.feeds[q]]; order = DimensionalData.Lookups.Unordered())),

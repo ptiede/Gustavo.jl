@@ -13,13 +13,13 @@ function search_plane(V, W, freqs, times, f0, t0; opts = Gustavo.Fring.FringeSea
     X, Wm = weighted_plane(V, W; flags)
     ax = FR._search_axes(freqs, times, opts, eltype(X))
     ws = FR.FringeWorkspace(X, Wm, X -> FR.scratch(ax.grid, ax, X))
-    return FR._baseline_fringe_search(ws, freqs, times, f0, t0, ax, opts, FR._search_cells(ax, opts))
+    return FR._baseline_fringe_search(ws, FR.FringeLikelihood(X, Wm, freqs, times, f0, t0), ax, opts, FR._search_cells(ax, opts))
 end
 
 function map_plane(V, W, freqs, times, f0, t0; opts = Gustavo.Fring.FringeSearch())
     FR = Gustavo.Fring
     X, Wm = weighted_plane(V, W)
-    return FR._fringe_map(X, Wm, freqs, times, f0, t0, opts, FR._search_cells(freqs, times, opts))
+    return FR._fringe_map(FR.FringeLikelihood(X, Wm, freqs, times, f0, t0), opts, FR._search_cells(freqs, times, opts))
 end
 
 # Every cell of one scan group (a `ProcessingSet` or its `GroupCells`), as
