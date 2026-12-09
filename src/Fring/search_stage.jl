@@ -254,9 +254,9 @@ function scan_antenna_terms(model, layout, θ, ti::Integer, antennas)
 end
 
 """
-    steer_scan(group, geom, params::FringeSearch, predicted; executor = SerialScheduler(), t0 = geom.t0) -> DimStack
+    steer_scan(gc::GroupCells, geom, params::FringeSearch, predicted; windows, executor, t0) -> DimStack
 
-Measure every cross cell of a scan group at the delay and rate a station
+Measure every cross cell of a scan group (`gc`, see [`search_scan`](@ref)) at the delay and rate a station
 solution predicts for it (`τ_{a,fa} − τ_{b,fb}`, and the same difference in
 rate) rather than at a blind search peak. `predicted = (; delay, rate)` holds
 `DimArray`s over `AntennaName × Feed`, as [`scan_antenna_terms`](@ref) returns
@@ -272,26 +272,23 @@ included, and its SNR is the search's `|D|/√Σw`, so steered and blind
 detections are comparable. A cell is not `valid` where it holds no usable
 data or either station's feed has no prediction.
 """
-steer_scan(group::XRadio.ProcessingSet, geom::DataGeometry, params::FringeSearch, predicted; kw...) =
-    steer_scan(_GroupCells(group, geom), geom, params, predicted; kw...)
-
 function steer_scan(
-        gc::_GroupCells, geom::DataGeometry, params::FringeSearch, predicted;
-        executor = SerialScheduler(), t0::Real = geom.t0,
+        gc::GroupCells, geom::DataGeometry, params::FringeSearch, predicted;
+        windows, executor, t0::Real,
     )
     station(x, a, f) = x[AntennaName(At(a)), Feed(At(f))]
-    return _measure_cells(gc, geom, params, Float64(t0), executor) do X, Wm, _, j, q
+    return _measure_cells(gc, windows, Float64(t0), executor, _ -> nothing) do ws, j, q
         a, b = gc.antenna_pairs[j]
         fa, fb = gc.feeds[q]
         delay = station(predicted.delay, a, fa) - station(predicted.delay, b, fb)
         rate = station(predicted.rate, a, fa) - station(predicted.rate, b, fb)
-        _steered_detection(X, Wm, gc, geom.f0, Float64(t0), delay, rate, params.steer_cells)
+        _steered_detection(ws.X, ws.Wm, gc, geom.f0, Float64(t0), delay, rate, params.steer_cells)
     end
 end
 
 # The matched filter of the weighted plane `(X, Wm)` at `(delay, rate)` as a
 # `Detection` whose `pfa` is over `cells` trials.
-function _steered_detection(X, Wm, gc::_GroupCells, f0, t0, delay, rate, cells)
+function _steered_detection(X, Wm, gc::GroupCells, f0, t0, delay, rate, cells)
     T = real(eltype(X))
     Wsum = sum(Wm)
     (Wsum > 0 && isfinite(delay) && isfinite(rate)) || return _invalid_detection(T)

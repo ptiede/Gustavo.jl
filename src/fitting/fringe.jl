@@ -46,22 +46,24 @@ StatsAPI.fit(search::Fring.FringeSearch, ms::XRadio.MeasurementSet; kwargs...) =
 
 function _search_one_scan(search::Fring.FringeSearch, group::XRadio.ProcessingSet, at, executor)
     geom = DataGeometry(group)
-    gc = Fring._GroupCells(group, geom)
+    gc = Fring.GroupCells(group, geom)
     epoch = sum(gc.times) / length(gc.times)
     scan = only(geom.scan_names)
+    ncells = Fring._family_cells(gc, search)
+    windows = Fring._readout_windows(search.readout, gc, geom)
     meta = (;
-        scan, epoch, geom, search, ncells = Fring._family_cells(gc, search),
+        scan, epoch, geom, search, ncells,
         search_cells = Fring._search_cells(gc.freqs, gc.times, search),
         freq_mean = sum(gc.freqs) / length(gc.freqs),
         freq_rms = Fring._rms_spread(gc.freqs), time_rms = Fring._rms_spread(gc.times),
-        windows = _window_meta(Fring._readout_windows(search.readout, gc, geom)),
+        windows = _window_meta(windows),
     )
     if isnothing(at)
-        res = Fring.search_scan(gc, geom, search; executor, t0 = epoch)
+        res = Fring.search_scan(gc, geom, search; windows, executor, t0 = epoch, family_cells = ncells)
         return DimensionalData.rebuild(res; metadata = meta)
     end
     predicted = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
-    res = Fring.steer_scan(gc, geom, search, predicted; executor, t0 = epoch)
+    res = Fring.steer_scan(gc, geom, search, predicted; windows, executor, t0 = epoch)
     return DimensionalData.rebuild(res; metadata = merge(meta, (; ncells = search.steer_cells, search_cells = search.steer_cells)))
 end
 

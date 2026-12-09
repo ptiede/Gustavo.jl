@@ -220,14 +220,24 @@
         @test_throws "measured no cell" FP.fringe_search_map(scan_det, ps; baseline = ("A1", "nope"))
         ps2, _ = _build_fringe_ps(; nscans = 2)
         @test_throws "must hold one scan" FP.fringe_search_map(scan_det, ps2)
+
+        # From the search options alone: the same surface and peak, with the
+        # pfa over that one search's cells.
+        ms = FP.fringe_search_map(metadata(scan_det).search, ps; baseline = pair, feeds)
+        @test labels(ms) == (scan, pair, feeds)
+        @test parent(ms.snr) == parent(m.snr)
+        @test (ms.detection.delay, ms.detection.rate, ms.detection.snr) == (m.detection.delay, m.detection.rate, m.detection.snr)
+        @test ms.ncells == metadata(scan_det).search_cells
+        @test ms.ncells < m.ncells && ms.pfa <= m.pfa
+        @test_throws UndefKeywordError FP.fringe_search_map(FP.FringeSearch(), ps; baseline = pair)
     end
 
     @testset "fringe_search_map after a hierarchical (MBD) search" begin
         # The solve's detection comes from the hierarchical search; the plotted
         # surface is always the full grid, and its peak must sit on that detection.
         search = FP.FringeSearch(algorithm = FP.HierarchicalMBD())
-        gc = FP._GroupCells(ps, sol.geom)
-        @test !isnothing(FP._search_axes(gc.freqs, gc.times, search, ComplexF32).mbd)
+        gc = FP.GroupCells(ps, sol.geom)
+        @test FP._search_axes(gc.freqs, gc.times, search, ComplexF32).grid isa FP.MBDAxes
         mbd = fit(search, ps)
         mdet = FP.fringe_detections(mbd)
         m = FP.fringe_search_map(only(mbd), ps)

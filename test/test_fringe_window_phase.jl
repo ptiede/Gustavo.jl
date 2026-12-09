@@ -5,6 +5,7 @@
 # and feed pair shared by the windows.
 
 @isdefined(_build_fringe_ps) || include("synthetic_ps.jl")
+@isdefined(search_plane) || include("plane_search.jl")
 
 using StableRNGs: StableRNG
 using Statistics: mean
@@ -310,9 +311,9 @@ end
     ps = _readout_ps(; misalign = true, noise = 0.05)
     group = only(values(groupby(ps, XRadio.ByScan())))
     geom = Gustavo.Calibration.DataGeometry(group)
-    gc = Gustavo.Fring._GroupCells(group, geom)
+    gc = Gustavo.Fring.GroupCells(group, geom)
     search = FringeSearch(; readout = PerSpectralWindow())
-    res = Gustavo.Fring.search_scan(gc, geom, search)
+    res = scan_search(gc, geom, search)
     cell = (AntennaPair(At(("A1", "A2"))), FeedPair(At((1, 1))))
     # Station terms predicting the blind peak for that cell.
     delay, rate = map(1:2) do _
@@ -320,16 +321,16 @@ end
     end
     delay[AntennaName(At("A1")), Feed(1)] = res[:delay][cell...]
     rate[AntennaName(At("A1")), Feed(1)] = res[:rate][cell...]
-    s = Gustavo.Fring.steer_scan(gc, geom, search, (; delay, rate))
+    s = scan_steer(gc, geom, search, (; delay, rate))
     for layer in (:window_delay, :window_amp, :window_snr)
         @test s[layer][cell...] ≈ res[layer][cell...] rtol = 1.0e-6
     end
     @test maximum(abs, rem2pi.(s[:window_phase][cell...] .- res[:window_phase][cell...], RoundNearest)) < 1.0e-6
     @test s[:snr][cell...] ≈ res[:snr][cell...] rtol = 1.0e-6
-    @test keys(Gustavo.Fring.steer_scan(gc, geom, FringeSearch(), (; delay, rate))) == (:delay, :rate, :phase, :amp, :snr, :pfa, :valid)
+    @test keys(scan_steer(gc, geom, FringeSearch(), (; delay, rate))) == (:delay, :rate, :phase, :amp, :snr, :pfa, :valid)
     # A feed without a prediction leaves every cell it is in unmeasured.
     delay[AntennaName(At("A4")), Feed(2)] = NaN
-    unpredicted = Gustavo.Fring.steer_scan(gc, geom, search, (; delay, rate))
+    unpredicted = scan_steer(gc, geom, search, (; delay, rate))
     a4 = [(p, f) for p in lookup(unpredicted, AntennaPair), f in lookup(unpredicted, FeedPair) if (p[1] == "A4" && f[1] == 2) || (p[2] == "A4" && f[2] == 2)]
     @test !isempty(a4)
     @test all(c -> !unpredicted[:valid][AntennaPair(At(c[1])), FeedPair(At(c[2]))], a4)

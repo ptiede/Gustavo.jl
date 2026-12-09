@@ -79,8 +79,7 @@ include("Fring/bandpass_diagnostics.jl")
     plot_fringe_search(parent, m; zoom)
 
 HOPS-style fringe-search diagnostic for one baseline of one scan — the plot for
-judging a suspected false fringe, from [`fringe_search_map`](@ref) or
-[`baseline_fringe_map`](@ref). Draws the delay–rate matched-filter SNR
+judging a suspected false fringe, from [`fringe_search_map`](@ref). Draws the delay–rate matched-filter SNR
 surface with delay/rate cross-sections through the peak, titled with the map's
 `refdims` (scan, baseline, feed pair), the refined detection (delay, rate,
 SNR) and its false-alarm probability. A real
@@ -109,8 +108,8 @@ interval. Provided by `GustavoMakieExt`.
 """
 function plot_coherence end
 
-export FringeSearch, baseline_fringe_search, FullGrid, HierarchicalMBD
-export FringeSearchMap, FringeDelay, FringeRate, baseline_fringe_map, fringe_search_map, fringe_pfa, fringe_snr_cut
+export FringeSearch, FullGrid, HierarchicalMBD
+export FringeSearchMap, FringeDelay, FringeRate, fringe_search_map, fringe_pfa, fringe_snr_cut
 export Stationization, antenna_closure_residuals
 export LeastSquares, SoftL1, OutlierMixture
 export default_fringe_model, default_adhoc_model, default_adhoc_phase_prior, default_adhoc_logamp_prior

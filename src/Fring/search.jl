@@ -7,7 +7,7 @@
 #
 # Precision: the compute type `C` follows the visibility block's own eltype, so
 # a `ComplexF32` caller's FFT runs natively in `Float32`. Axis origins and
-# spacings (`_uniform_axis`'s `origin`/`step`, `_MBDAxes`'s `f_lo`/`bc_step`)
+# spacings (`_uniform_axis`'s `origin`/`step`, `MBDAxes`'s `f_lo`)
 # and the `freqs`/`times` that `_exact_matched_filter` uses must stay `Float64`
 # whatever `C` is: they are absolute physical values near 10¹¹ Hz, and
 # `Float32`'s ~7 significant digits would quantize a GHz-scale origin to within
@@ -48,10 +48,10 @@ those cases instead.
 struct HierarchicalMBD <: AbstractSearchAlgorithm end
 
 """
-    FringeSearch(; delay_window, rate_window, oversample, quad_interp, algorithm, steer_cells, readout)
+    FringeSearch(; delay_window, rate_window, oversample, algorithm, steer_cells, readout)
 
 Options for a fringe search: `fit(FringeSearch(...), ps)` searches every scan
-of `ps`, and [`baseline_fringe_search`](@ref) one baseline.
+of `ps`, and [`fringe_search_map`](@ref) maps one baseline's search.
 
 Every cell holding usable data yields a peak with its signal-to-noise and
 false-alarm probability; no detection threshold is applied here — admission
@@ -65,17 +65,16 @@ recorded `pfa`.
   hides a station outright. Keep any choice well inside the ±1/(2Δt) Nyquist
   rate, past which a peak is an alias of its own wrap.
 - `oversample`    : zero-padding factor per axis, equivalently the number of grid
-  cells laid across the main lobe of the delay response. It sets which lobe the
-  search finds, not how accurately the delay is then measured — `quad_interp`
-  polishes the peak off-grid — so it only has to be fine enough to tell the main
-  lobe from the alias lobes a gapped frequency axis puts beside it. `:auto`
-  (default) therefore reads it off that axis: 2 for contiguous channels, rising
-  to 8 as the bands sparsify toward the [`HierarchicalMBD`](@ref) crossover.
-  An explicit positive `Int` overrides it; raise it if detections are landing on
-  a multi-band alias, or lower it if the axis is contiguous and the search is the
-  bottleneck. Cost is quadratic — the grid is `oversample·nchan ×
-  oversample·ntime`, so 8 is ~16× the work of 2.
-- `quad_interp`   : polish the peak off-grid on the exact matched filter. Default true.
+  cells laid across the main lobe of the delay (or rate) response. It sets which
+  lobe the search finds, not how accurately the peak is then measured — the peak
+  is polished off-grid on the exact matched filter — so it only has to be fine
+  enough to tell the main lobe from the alias lobes a gapped axis puts beside it.
+  `:auto` (default) therefore reads each axis's factor off that axis's own
+  sparsity: 2 for contiguous channels or integrations, rising to 8 as the bands
+  sparsify toward the [`HierarchicalMBD`](@ref) crossover. An explicit positive
+  `Int` pads both axes by that factor; raise it if detections are landing on a
+  multi-band alias, or lower it if the axes are contiguous and the search is the
+  bottleneck. The grid is `oversample·nchan × oversample·ntime`.
 - `algorithm`     : [`FullGrid`](@ref)`()`, [`HierarchicalMBD`](@ref)`()`, or the sentinel `:auto` (default), which picks
   between them from the frequency axis: `HierarchicalMBD` when the axis has ≥ 2
   band blocks and the common grid would be > 4× the real channel count (mostly
@@ -95,7 +94,6 @@ Base.@kwdef struct FringeSearch
     delay_window::Tuple{Float64, Float64} = (-1.0e-6, 1.0e-6)
     rate_window::Tuple{Float64, Float64} = (-0.8, 0.8)
     oversample::Union{Symbol, Int} = :auto
-    quad_interp::Bool = true
     algorithm::Union{Symbol, AbstractSearchAlgorithm} = :auto
     steer_cells::Float64 = 9.0
     readout::AbstractFrequencySegmentation = GlobalFrequency()
@@ -144,38 +142,23 @@ function _detection(Dref, delay, rate, Wsum::T, family_cells::Real) where {T}
     return Detection{T}((delay, rate, phase, absref / Wsum, snr, T(fringe_pfa(snr, family_cells)), true))
 end
 
-"""
-    FringeWorkspace(::Type{C})
-
-Reusable scratch for [`baseline_fringe_search`](@ref) at compute type `C`
-(`ComplexF32` or `ComplexF64`, matching the visibilities' element type). Pass
-one per task so the search does not allocate its grid on every call.
-"""
-mutable struct FringeWorkspace{C, T}
-    nf::Int
-    nt::Int
-    G::Matrix{C}
-    D::Matrix{C}
-    mbd::Any                   # lazily-built `_MBDWorkspace{C}` for the hierarchical path
-    X::Matrix{C}               # the cell's weighted visibilities `w·v`
-    Wm::Matrix{T}              # and weights, both zero at an unusable sample
+# One task's buffers for the cells of a scan: the cell's weighted plane
+# `X = w·v` and `Wm = w` (zero at an unusable sample), the vectors the
+# exact-filter polish collapses the plane into, and the search algorithm's own
+# `scratch` (`nothing` for a measurement that runs no search).
+struct FringeWorkspace{M <: AbstractMatrix, W <: AbstractMatrix, B, R}
+    X::M
+    Wm::W
+    polish::B
+    scratch::R
 end
-FringeWorkspace{C}() where {C} = FringeWorkspace{C, real(C)}(
-    0, 0, Matrix{C}(undef, 0, 0), Matrix{C}(undef, 0, 0), nothing,
-    Matrix{C}(undef, 0, 0), Matrix{real(C)}(undef, 0, 0),
-)
-FringeWorkspace(::Type{C}) where {C} = FringeWorkspace{C}()
 
-# Ensure `ws` is sized for an `nf × nt` grid at compute type `C` (reallocating
-# only when the size changes); `C` must match `ws`'s own compute type.
-function _ensure_workspace!(ws::FringeWorkspace{C}, ::Type{C}, nf::Integer, nt::Integer) where {C}
-    if ws.nf != nf || ws.nt != nt
-        ws.G = zeros(C, nf, nt)
-        ws.D = similar(ws.G)
-        ws.nf = Int(nf)
-        ws.nt = Int(nt)
-    end
-    return ws
+# The workspace around the plane `(X, Wm)`, its scratch `scratch_of(X)`.
+function FringeWorkspace(X::AbstractMatrix, Wm::AbstractMatrix, scratch_of)
+    C = eltype(X)
+    S = similar(X, C, (axes(X, 1),))
+    polish = (; S, Tt = similar(X, C, (axes(X, 2),)), cf = similar(S))
+    return FringeWorkspace(X, Wm, polish, scratch_of(X))
 end
 
 # The scan's shared FFT plan at compute type `C`. `FFTW.MEASURE` times candidate
@@ -212,7 +195,7 @@ end
 # Next FFT-friendly size ≥ m (products of small primes are fast in FFTW).
 _fast_fft_size(m::Integer) = nextprod((2, 3, 5, 7), max(1, m))
 
-# A `_uniform_axis` descriptor (concrete NamedTuple type, so `_SearchAxes` fields
+# A `_uniform_axis` descriptor (concrete NamedTuple type, so `SearchAxes` fields
 # stay type-stable). Always Float64 — see `_uniform_axis`.
 const _Axis = @NamedTuple{origin::Float64, step::Float64, n::Int, degenerate::Bool}
 
@@ -221,16 +204,43 @@ const _Axis = @NamedTuple{origin::Float64, step::Float64, n::Int, degenerate::Bo
 # vectors (at compute precision `T`). These depend only on (freqs, times,
 # oversample, C), so `_search_axes` builds them once per scan group for every
 # (antenna pair, feed pair) cell.
-struct _SearchAxes{T, M, P}
+struct SearchAxes{T, G}
     fax::_Axis
     tax::_Axis
     nf_pad::Int
     nt_pad::Int
     delays::Vector{T}
     rates::Vector{T}
-    mbd::M                     # `_MBDAxes{T}` for the hierarchical path, else `nothing`
-    plan::P                    # full-grid FFT plan (at compute type C); `nothing` when `mbd` owns the plans
+    grid::G                    # the algorithm's own geometry: `FullGridAxes` or `MBDAxes`
 end
+
+# The full-grid search's geometry: its FFT plan at compute type `C` and the
+# in-window rows (`delay_bins`) and columns (`rate_bins`) of the transformed
+# plane, in FFT order: the peak scan keeps the first of equal cells, so the
+# order decides between exactly equal aliases.
+struct FullGridAxes{P}
+    plan::P
+    delay_bins::Vector{Int}
+    rate_bins::Vector{Int}
+end
+
+# The full-grid search's per-task buffers: the gridded plane `G` and its
+# transform `D`.
+struct FullGridScratch{M <: AbstractMatrix}
+    G::M
+    D::M
+end
+
+scratch(::FullGridAxes, ax::SearchAxes, X) =
+    FullGridScratch(similar(X, eltype(X), (ax.nf_pad, ax.nt_pad)), similar(X, eltype(X), (ax.nf_pad, ax.nt_pad)))
+
+# The positions of `x` inside `window`.
+_window_bins(x, window, degenerate::Bool) = [k for k in eachindex(x) if _in_window(x[k], window, degenerate)]
+
+# One grid step of each conjugate axis (zero on a degenerate axis, whose
+# coordinate is not searched).
+_delay_bin(ax::SearchAxes{T}) where {T} = ax.fax.degenerate ? zero(T) : T(1 / (ax.nf_pad * ax.fax.step))
+_rate_bin(ax::SearchAxes{T}) where {T} = ax.tax.degenerate ? zero(T) : T(1 / (ax.nt_pad * ax.tax.step))
 
 # The rate axis spans ±1/(2Δt); a window reaching into that wrap admits peaks
 # indistinguishable from aliases of their own conjugate. The window is a
@@ -261,11 +271,11 @@ boundary. The window, not the data, then chose that peak: the true fringe rate
 lies outside it, and the station it belongs to is being hidden rather than
 measured.
 """
-function _warn_edge_peaks(scube, opts::FringeSearch, ax::_SearchAxes)
+function _warn_edge_peaks(scube, opts::FringeSearch, ax::SearchAxes)
     ax.tax.degenerate && return nothing
     lo, hi = opts.rate_window
     (isfinite(lo) && isfinite(hi)) || return nothing
-    drate = 1 / (ax.tax.step * ax.nt_pad)
+    drate = _rate_bin(ax)
     rate = scube[:rate]
     pfa = scube[:pfa]
     valid = scube[:valid]
@@ -282,143 +292,21 @@ function _warn_edge_peaks(scube, opts::FringeSearch, ax::_SearchAxes)
     return nothing
 end
 
-function _search_axes(freqs::AbstractVector, times::AbstractVector, opts::FringeSearch, ::Type{C}) where {C}
+# The scan's search geometry for `algorithm`, at compute type `C`.
+function _search_axes(
+        freqs::AbstractVector, times::AbstractVector, opts::FringeSearch, ::Type{C}, algorithm = opts.algorithm,
+    ) where {C}
     T = real(C)
     fax = _uniform_axis(freqs)
     tax = _uniform_axis(times)
     _check_rate_window(tax, opts)
-    # Resolve the padding factor once per group, here at the boundary, so every
-    # grid below reads a concrete Int (`_resolve_algorithm` resolves the same way).
-    ropts = _with_oversample(opts, _resolve_oversample(opts.oversample, fax, length(freqs)))
-    nf_pad = fax.degenerate ? 1 : _fast_fft_size(ropts.oversample * fax.n)
-    nt_pad = tax.degenerate ? 1 : _fast_fft_size(ropts.oversample * tax.n)
+    # Resolved once here, so every grid below reads a concrete Int.
+    nf_pad = fax.degenerate ? 1 : _fast_fft_size(_resolve_oversample(opts.oversample, fax, length(freqs)) * fax.n)
+    nt_pad = tax.degenerate ? 1 : _fast_fft_size(_resolve_oversample(opts.oversample, tax, length(times)) * tax.n)
     delays = fax.degenerate ? [zero(T)] : collect(fftfreq(nf_pad, T(1.0 / fax.step)))
     rates = tax.degenerate ? [zero(T)] : collect(fftfreq(nt_pad, T(1.0 / tax.step)))
-    mbd = _maybe_mbd_axes(freqs, fax, tax, rates, ropts, C)
-    # The full-grid path executes `plan`; the hierarchical path carries its own
-    # plans on `mbd` and never touches this one, so only build it when needed.
-    plan = isnothing(mbd) ? _plan_grid(C, nf_pad, nt_pad) : nothing
-    return _SearchAxes(fax, tax, nf_pad, nt_pad, delays, rates, mbd, plan)
-end
-
-"""
-    fringe_plane(V, W, freqs, times; flags = nothing) -> DimStack
-
-Wrap one (baseline, correlation product) block into the `(Frequency, Ti)` stack
-[`baseline_fringe_search`](@ref) takes: layers `:vis`, `:weights` and `:flags`,
-with `freqs` (Hz) and `times` (s) as the two lookups. `flags` defaults to
-nothing flagged.
-
-`V`/`W`/`flags` may be vectors instead, for a single-time (`(nchan,)`, delay
-only) or single-channel (`times`-length, rate only) block.
-
-"""
-function fringe_plane(V, W, freqs, times; flags = nothing)
-    # The returned stack's lookups are `freqs`/`times` themselves, so the block
-    # is read 1-based. Declared here, where the argument can be named: the
-    # vector path reshapes, which would otherwise drop an offset silently.
-    Base.require_one_based_indexing(V, W)
-    isnothing(flags) || Base.require_one_based_indexing(flags)
-    size(V) == size(W) || throw(
-        DimensionMismatch("V is $(size(V)) and W is $(size(W)); they must have the same shape")
-    )
-    isnothing(flags) || size(flags) == size(V) || throw(
-        DimensionMismatch("flags is $(size(flags)) and V is $(size(V)); they must have the same shape")
-    )
-    Vm, Wm, Fm = _as_plane_arrays(V, W, flags, freqs, times)
-    d = (Frequency(collect(freqs)), Ti(collect(times)))
-    return DimStack(
-        (
-            vis = DimArray(Vm, d), weights = DimArray(Wm, d), flags = DimArray(Fm, d),
-        )
-    )
-end
-
-# Reshape a block to `(nchan, ntime)`. A vector is read as one time when its
-# length matches `freqs` and as one channel when it matches `times`.
-function _as_plane_arrays(V::AbstractMatrix, W, flags, freqs, times)
-    (size(V, 1) == length(freqs) && size(V, 2) == length(times)) || throw(
-        DimensionMismatch(
-            "V is $(size(V)); expected (length(freqs), length(times)) = " *
-                "($(length(freqs)), $(length(times)))"
-        )
-    )
-    return V, W, isnothing(flags) ? falses(size(V)) : flags
-end
-
-function _as_plane_arrays(V::AbstractVector, W, flags, freqs, times)
-    if length(V) == length(freqs) && length(times) == 1
-        sz = (length(V), 1)
-    elseif length(V) == length(times) && length(freqs) == 1
-        sz = (1, length(V))
-    else
-        throw(
-            DimensionMismatch(
-                "vector fringe_plane: length(V)=$(length(V)) matches neither " *
-                    "freqs ($(length(freqs))) nor times ($(length(times)))"
-            )
-        )
-    end
-    return reshape(V, sz), reshape(W, sz), isnothing(flags) ? falses(sz) : reshape(flags, sz)
-end
-
-"""
-    baseline_fringe_search(plane, f0, t0; opts = FringeSearch()) -> Detection
-
-Search one (baseline, correlation product) block for the group delay, fringe
-rate, and phase that align the visibility phasor. `plane` is a `DimStack` on
-`(Frequency, Ti)` carrying `:vis`, `:weights` (inverse-variance) and `:flags`,
-such as one built from plain arrays by [`fringe_plane`](@ref). `f0`, `t0` are the delay/rate reference
-frequency and epoch, and the returned phase is referenced to them.
-
-A sample is used when its flag is unset and it carries usable statistics — a
-finite visibility and a finite, positive weight. The two are independent: a
-flag that a caller clears makes the sample available again at the weight it
-already had.
-
-The search runs natively at the visibility layer's own compute type
-`C = eltype(plane[:vis])` (`ComplexF32` or `ComplexF64`; FFTW supports no other
-complex type), so a `ComplexF32` block returns a `Detection{Float32}`.
-"""
-function baseline_fringe_search(
-        plane::AbstractDimStack, f0::Real, t0::Real;
-        opts::FringeSearch = FringeSearch(),
-        workspace::Union{Nothing, FringeWorkspace} = nothing,
-    )
-    freqs, times = _plane_axes(plane)
-    C = eltype(plane[:vis])
-    ax = _search_axes(freqs, times, opts, C)
-    # A standalone search is a family of one, so its own cell count is the family's.
-    return _baseline_fringe_search(
-        plane, freqs, times, f0, t0, ax, workspace, opts, _search_cells(ax, opts),
-    )
-end
-
-# The plane's own frequency and time lookups, which label its two axes.
-_plane_axes(plane) = (lookup(plane[:vis], Frequency), lookup(plane[:vis], Ti))
-
-# The plane's visibility, weight and flag layers, each as a plain
-# `(Frequency, Ti)` matrix whatever order the plane is stored in.
-_plane_layers(plane) = map(
-    L -> PermutedDimsArray(parent(L), dimnum(L, (Frequency, Ti))),
-    (plane[:vis], plane[:weights], plane[:flags]),
-)
-
-# A plane's weighted visibilities and weights (`_weigh_plane!`) in `ws`.
-function _gather_plane!(ws::FringeWorkspace, plane)
-    V, W, F = _plane_layers(plane)
-    X, Wm = _plane_buffers!(ws, size(V))
-    _weigh_plane!(X, Wm, V, W, F)
-    return X, Wm
-end
-
-# `ws`'s weighted plane, resized to `shape`.
-function _plane_buffers!(ws::FringeWorkspace, shape)
-    if size(ws.X) != shape
-        ws.X = similar(ws.X, shape)
-        ws.Wm = similar(ws.Wm, shape)
-    end
-    return ws.X, ws.Wm
+    base = (; fax, tax, nf_pad, nt_pad, delays, rates)
+    return SearchAxes(base..., _grid_axes(algorithm, freqs, base, opts, C))
 end
 
 # The weighted plane of visibilities `V`, weights `W` and flags `F`, in the
@@ -476,75 +364,64 @@ function _grid!(
     return Wsum
 end
 
-# The full-grid gridding onto `ws.G`, shared by the search and
-# `baseline_fringe_map`; returns Σw.
-function _grid_visibilities!(
-        ws::FringeWorkspace{C, T}, X::AbstractMatrix, Wm::AbstractMatrix,
-        freqs::AbstractVector, times::AbstractVector, ax::_SearchAxes,
-    ) where {C, T}
+# `X` and `Wm` are one `(Frequency, Ti)` plane labeled by `freqs` and `times`.
+function _check_plane(X, Wm, freqs, times)
     check_layer_axes(X, Wm)
     _check_coord(X, 1, freqs)
     _check_coord(X, 2, times)
-    return _grid!(ws.G, X, Wm, freqs, times, axes(X, 1), ax.fax.origin, ax.fax, ax.tax, zero(T))
+    return nothing
 end
 
-# Core matched-filter search on a precomputed `_SearchAxes` — the hot path called
-# once per (baseline, product). `baseline_fringe_search` above is the public,
-# one-off wrapper that builds the axes then calls this; the group search builds the
-# axes once and calls this directly for every baseline.
-# The numeric kernels below work on the plane's weighted visibilities and
-# weights as plain arrays (`_gather_plane!`): they are swept thousands of times
-# per solve and index by position, so the stack is read once here rather than at
-# every call.
-function _baseline_fringe_search(
-        plane::AbstractDimStack,
-        freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        ax::_SearchAxes, workspace::Union{Nothing, FringeWorkspace}, opts::FringeSearch,
-        family_cells::Real,
-    )
-    ws = something(workspace, FringeWorkspace(eltype(plane[:vis])))
-    X, Wm = _gather_plane!(ws, plane)
-    return _baseline_fringe_search(X, Wm, freqs, times, f0, t0, ax, ws, opts, family_cells)
+# Grid the plane onto `s.G` and transform it into `s.D`; returns Σw.
+function _transform!(s::FullGridScratch, grid::FullGridAxes, X, Wm, freqs, times, ax::SearchAxes{T}) where {T}
+    Wsum = _grid!(s.G, X, Wm, freqs, times, axes(X, 1), ax.fax.origin, ax.fax, ax.tax, zero(T))
+    Wsum > 0 && mul!(s.D, grid.plan, s.G)
+    return Wsum
 end
 
+# One cell's detection: the search algorithm's rough peak on the weighted plane
+# in `ws`, polished on the exact matched filter. Called once per (antenna pair,
+# feed pair) cell with the scan's shared axes `ax`.
 function _baseline_fringe_search(
-        X::AbstractMatrix, Wm::AbstractMatrix,
-        freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        ax::_SearchAxes, workspace::FringeWorkspace, opts::FringeSearch,
-        family_cells::Real,
+        ws::FringeWorkspace, freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
+        ax::SearchAxes, opts::FringeSearch, family_cells::Real,
     )
-    C = eltype(X)
-    # Hierarchical multi-band path (never allocates the big common-Δf grid).
-    isnothing(ax.mbd) ||
-        return _mbd_fringe_search(X, Wm, freqs, times, f0, t0, ax, workspace, opts, family_cells)
+    (; X, Wm) = ws
+    _check_plane(X, Wm, freqs, times)
+    peak = _rough_peak(ax.grid, ws.scratch, X, Wm, freqs, times, f0, t0, ax, opts)
+    return _polished_detection(ws, peak, freqs, times, f0, t0, family_cells)
+end
 
-    T = real(C)
-    fax = ax.fax
-    tax = ax.tax
-    nf_pad = ax.nf_pad
-    nt_pad = ax.nt_pad
+# The detection at the rough `peak`, or the invalid one when there is none. The
+# grid only locates the main lobe; the reported delay, rate, phase and amplitude
+# come from the exact matched filter, referenced to (f0, t0):
+#     Dref = Σ w·V·exp(−2πi[delay·(f−f0) + rate·(t−t0)])
+# so amp = |Dref|/Σw and φ = angle(Dref).
+function _polished_detection(ws::FringeWorkspace, peak, freqs, times, f0, t0, family_cells)
+    isnothing(peak) && return _invalid_detection(real(eltype(ws.X)))
+    (; delay, rate, delay_bin, rate_bin, Wsum) = peak
+    pk = _polish_peak_exact!(ws.polish, ws.X, freqs, times, f0, t0, delay, rate; delay_bin, rate_bin)
+    return _detection(pk.Dref, pk.delay, pk.rate, Wsum, family_cells)
+end
 
-    # Reuse the workspace's gridding buffer (zeroed each call) and the scan's
-    # shared FFT plan instead of allocating an `nf_pad × nt_pad` `C` grid and
-    # replanning on every call.
-    ws = _ensure_workspace!(workspace, C, nf_pad, nt_pad)
-    Wsum = _grid_visibilities!(ws, X, Wm, freqs, times, ax)
-    Wsum > 0 || return _invalid_detection(T)
+# The search's rough peak `(; delay, rate, delay_bin, rate_bin, Wsum)` inside
+# the search windows, from which the polish starts, or `nothing` when the cell
+# holds no usable sample or no window cell.
+function _rough_peak(
+        grid::FullGridAxes, s::FullGridScratch, X::AbstractMatrix, Wm::AbstractMatrix,
+        freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
+        ax::SearchAxes, opts::FringeSearch,
+    )
+    Wsum = _transform!(s, grid, X, Wm, freqs, times, ax)
+    return _plane_peak(s.D, grid, ax, Wsum)
+end
 
-    D = ws.D
-    mul!(D, ax.plan, ws.G)
-
-    # Conjugate-axis coordinates: delays (s) ↔ frequency grid, rates (Hz) ↔ time.
-    # Precomputed once per group in `ax` (identical every call).
-    delays = ax.delays
-    rates = ax.rates
-
-    # Peak of |D| inside the search windows.
+# The largest in-window cell of the transformed plane `D`.
+function _plane_peak(D, grid::FullGridAxes, ax::SearchAxes, Wsum)
+    Wsum > 0 || return nothing
     kbest = lbest = 0
-    peakabs = -one(T)
-    kidx = [k for k in eachindex(delays) if _in_window(delays[k], opts.delay_window, fax.degenerate)]
-    lidx = [l for l in eachindex(rates) if _in_window(rates[l], opts.rate_window, tax.degenerate)]
-    for l in lidx, k in kidx
+    peakabs = -one(Wsum)
+    for l in grid.rate_bins, k in grid.delay_bins
         a = abs(D[k, l])
         if a > peakabs
             peakabs = a
@@ -552,30 +429,8 @@ function _baseline_fringe_search(
             lbest = l
         end
     end
-    peakabs >= 0 || return _invalid_detection(T)
-
-    # Refine the peak on the exact matched filter (scalloping-free), seeded at the
-    # FFT peak cell: the FFT only locates the main lobe, and `_polish_peak_exact!`
-    # finds the sub-cell peak of the true objective, so accuracy does not rest on
-    # a fine `oversample` grid. φ and amplitude are read off the exact complex
-    # peak, referenced directly to (f0, t0) with no FFT scalloping or grid-origin
-    # rotation:
-    #     Dref = Σ w·V·exp(−2πi[delay·(f−f0) + rate·(t−t0)])
-    # so amp = |Dref|/Σw, φ = angle(Dref).
-    delay = delays[kbest]
-    rate = rates[lbest]
-    if opts.quad_interp
-        pk = _polish_peak_exact!(
-            X, freqs, times, f0, t0, delay, rate;
-            delay_bin = fax.degenerate ? zero(T) : T(1 / (nf_pad * fax.step)),
-            rate_bin = tax.degenerate ? zero(T) : T(1 / (nt_pad * tax.step)),
-            refine_delay = !fax.degenerate, refine_rate = !tax.degenerate,
-        )
-        delay, rate, Dref = pk.delay, pk.rate, pk.Dref
-    else
-        Dref = _exact_matched_filter(X, freqs, times, f0, t0, delay, rate)
-    end
-    return _detection(Dref, delay, rate, Wsum, family_cells)
+    peakabs >= 0 || return nothing
+    return (; delay = ax.delays[kbest], rate = ax.rates[lbest], delay_bin = _delay_bin(ax), rate_bin = _rate_bin(ax), Wsum)
 end
 
 # The matched filter `Σ w·v·cis(−2π[delay·(f−f0) + rate·(t−t0)])` of the weighted
@@ -606,11 +461,11 @@ end
 # frequency collapse followed by its sweep, so the two agree exactly;
 # `_collapse_time!` sums time-major and agrees to float rounding.
 
-function _collapse_time!(S, X::AbstractMatrix{C}, times, t0::Real, rate::Real) where {C}
+# `pt` is scratch for the time phasors.
+function _collapse_time!(S, pt, X::AbstractMatrix{C}, times, t0::Real, rate::Real) where {C}
     _check_coord(X, 1, S)
     _check_coord(X, 2, times)
     T = real(C)
-    pt = similar(X, C, (axes(X, 2),))
     for ti in eachindex(pt, times)
         pt[ti] = _phasor(T, rate, times[ti], t0)
     end
@@ -641,32 +496,34 @@ end
 
 # Refine a coarse (delay, rate) peak by maximizing the exact matched filter
 # |Σ w·V·exp(−2πi[τ(f−f0)+ṙ(t−t0)])| directly, rather than fitting a parabola to
-# the coarse FFT |D|, whose bias grows with the grid cell size. Four passes of a
+# the coarse FFT |D|, whose bias grows with the grid cell size. Passes of a
 # per-axis 3-point parabolic step on the exact objective, seeded at the FFT peak
 # cell with a half-bin probe. Each axis is swept on its collapsed vector
 # (`_collapse_time!`/`_collapse_freq!`), so a pass costs two matrix–vector
 # products of the weighted plane rather than one sweep per probe.
 #
-# Four passes shrink the probe bracket to `bin/32`, over which the main lobe is
-# quadratic to well within the noise; the accepted step is the parabola vertex,
-# a continuous estimate, so the achieved resolution is not the bracket width.
+# The passes end once the probe is below 1/256 of the axis's resolution, over
+# which the main lobe is quadratic to well within the noise; the accepted step
+# is the parabola vertex, a continuous estimate, so the achieved resolution is
+# not the bracket width.
 # Optimizing the true objective can only raise |D|, so the refined SNR is at
 # least the on-grid SNR; steps that leave the seed cell or head downhill are
-# rejected, so a coarse grid still seeds it safely. A degenerate axis passes
-# `refine_* = false`, its conjugate coordinate fixed at 0, and the polish
-# reduces to a single exact evaluation. Returns `(delay, rate, Dref)` at the
-# compute precision `real(eltype(V))`.
+# rejected, so a coarse grid still seeds it safely. A zero bin leaves that
+# coordinate fixed (a degenerate axis); with both zero the polish reduces to a
+# single exact evaluation. Returns `(delay, rate, Dref)` at the compute
+# precision `real(eltype(X))`. `buf` holds the collapsed vectors `S`, `Tt` and
+# the phasors `cf`, index-matched to `X`'s axes so `_phase_sum`'s
+# `eachindex(z, coord)` checks each against the coordinate it is swept over.
 function _polish_peak_exact!(
-        X, freqs, times, f0, t0, delay0::Real, rate0::Real;
+        buf, X, freqs, times, f0, t0, delay0::Real, rate0::Real;
         delay_bin::Real, rate_bin::Real,
-        refine_delay::Bool, refine_rate::Bool,
     )
     T = real(eltype(X))
+    (; S, Tt, cf) = buf
     delay, rate = T(delay0), T(rate0)
-    Dref = _exact_matched_filter(X, freqs, times, f0, t0, delay, rate)
-    # Per-axis probe half-width, shrunk geometrically each pass so the search
-    # hones from the coarse seed cell to well below the fringe resolution
-    # whatever `oversample` is. The seed is the FFT argmax, so the true peak lies
+    # Per-axis probe half-width, halved each pass until it is below 1/256 of
+    # the axis's resolution (1/span), so the polish ends at the same precision
+    # whatever the grid. The seed is the FFT argmax, so the true peak lies
     # within ±half a grid bin and probing ±bin/2 brackets it. Where the three
     # probes are concave the parabolic vertex is taken, else a step toward the
     # taller side; the step is clamped to one probe width rather than rejected,
@@ -674,29 +531,31 @@ function _polish_peak_exact!(
     # always walks toward the peak and only an uphill move is kept. Each axis'
     # three probes and its center are read off the same collapsed vector, so the
     # parabola is built from mutually consistent values.
-    hd = refine_delay ? T(delay_bin) / 2 : zero(T)
-    hr = refine_rate ? T(rate_bin) / 2 : zero(T)
-    (hd > 0 || hr > 0) || return (delay = delay, rate = rate, Dref = Dref)
-    # Index-matched to the cube's own axes, so `_phase_sum`'s `eachindex(z, coord)`
-    # checks each collapsed vector against the coordinate it is swept over.
-    C = eltype(X)
-    S = similar(X, C, (axes(X, 1),))
-    Tt = similar(X, C, (axes(X, 2),))
-    cf = similar(X, C, (axes(X, 1),))
-    for _ in 1:4
-        if hd > 0
-            _collapse_time!(S, X, times, t0, rate)
+    hd = T(delay_bin) / 2
+    hr = T(rate_bin) / 2
+    hd_min = T(_finest_probe(freqs))
+    hr_min = T(_finest_probe(times))
+    _collapse_time!(S, Tt, X, times, t0, rate)
+    collapsed_at = rate
+    Dref = _phase_sum(S, freqs, f0, delay)
+    while hd > hd_min || hr > hr_min
+        if hd > hd_min
+            rate == collapsed_at || (_collapse_time!(S, Tt, X, times, t0, rate); collapsed_at = rate)
             delay, Dref = _polish_step(S, freqs, f0, delay, hd, Dref)
             hd /= 2
         end
-        if hr > 0
+        if hr > hr_min
             _collapse_freq!(Tt, cf, X, freqs, f0, delay)
             rate, Dref = _polish_step(Tt, times, t0, rate, hr, Dref)
             hr /= 2
         end
     end
-    return (delay = delay, rate = rate, Dref = Dref)
+    return (; delay, rate, Dref)
 end
+
+# The polish's last probe half-width on an axis with coordinates `x`: 1/256 of
+# its resolution.
+_finest_probe(x) = 1 / (256 * (maximum(x) - minimum(x)))
 
 # One polish step of the coordinate `x` swept over the collapsed vector `z`,
 # probing `±h`: the moved coordinate and its matched filter when the move is
@@ -709,21 +568,6 @@ function _polish_step(z, coord, origin, x, h, D)
     iszero(δ) && return x, D
     Dn = _phase_sum(z, coord, origin, x + δ)
     return abs(Dn) >= b0 ? (x + δ, Dn) : (x, D)
-end
-
-# The delay polish of `_polish_peak_exact!` on the time-collapsed vector `S`
-# alone, the rate held where `S` was collapsed: `(delay, D)` with `D` referred
-# to `f0`. A zero `delay_bin` leaves the delay at `delay0`.
-function _polish_delay(S, freqs, f0, delay0::Real, delay_bin::Real)
-    delay = delay0
-    D = _phase_sum(S, freqs, f0, delay)
-    h = delay_bin / 2
-    h > 0 || return delay, D
-    for _ in 1:4
-        delay, D = _polish_step(S, freqs, f0, delay, h, D)
-        h /= 2
-    end
-    return delay, D
 end
 
 # The polish's step from probes `am, b0, ap` at `−h, 0, +h`: the parabola vertex
@@ -756,7 +600,7 @@ _in_window(x::Real, window::Tuple{<:Real, <:Real}, degenerate::Bool) =
 # exact matched filter arbitrates it are derived in
 # `docs/src/fringe_fitting.md`. Noise and SNR conventions are identical to the
 # full-grid path: every cube cell is a matched-filter output with variance Σw
-# under noise, so the same strided-median estimate applies.
+# under noise.
 
 # Approximate GCD of nonnegative reals within absolute tolerance `tol` (folded
 # Euclid: remainders within `tol` of 0 OR of the divisor count as exact).
@@ -800,17 +644,16 @@ function _detect_freq_groups(freqs::AbstractVector, Δf::Real)
     return freqgroups
 end
 
-# Precomputed hierarchical-search geometry (per scan group, like `_SearchAxes`).
-# `f_lo`/`bc_step` are absolute band-origin (Hz) quantities and stay `Float64`,
+# Precomputed hierarchical-search geometry (per scan group, like `SearchAxes`).
+# `f_lo` holds absolute band origins (Hz) and stays `Float64`,
 # like `_Axis`'s `origin`/`step`; the SBD/MBD/rate coordinates (`ambig`,
 # `sbd_bin`, `mbd_bin`, `sbd_val`, `mbd`, `rate_val`) are small FFT-conjugate
-# values and track the search's compute precision `T`, like `_SearchAxes`'s
+# values and track the search's compute precision `T`, like `SearchAxes`'s
 # `delays`/`rates`.
-struct _MBDAxes{T, PB, PC}
+struct MBDAxes{T, PB, PC}
     freqgroups::Vector{UnitRange{Int}}   # channel-index blocks, each monotonic in frequency
     f_lo::Vector{Float64}           # per-band grid origin (lowest channel freq)
     bc_bin::Vector{Int}             # band-origin bin on the Δbc grid (1-based)
-    bc_step::Float64                # Δbc: common band-origin grid spacing
     nbc_pad::Int                    # padded band-center FFT length
     nfb_pad::Int                    # padded per-band (SBD) FFT length, shared
     ambig::T                        # MBD ambiguity A = 1/Δbc
@@ -826,9 +669,7 @@ struct _MBDAxes{T, PB, PC}
     planc::PC                       # stage-2 band-center FFT plan (nbc_pad × nrw, dim 1), compute type C
 end
 
-# Resolve `FringeSearch.algorithm` to a concrete algorithm. The `:auto` sentinel
-# reads the frequency axis; an explicit algorithm passes through untouched.
-_resolve_algorithm(alg::AbstractSearchAlgorithm, freqs, fax::_Axis) = alg
+# The algorithm `algorithm = :auto` prefers for a frequency axis.
 function _resolve_algorithm(alg::Symbol, freqs, fax::_Axis)
     alg === :auto || throw(
         ArgumentError(
@@ -842,10 +683,14 @@ function _resolve_algorithm(alg::Symbol, freqs, fax::_Axis)
 end
 
 """
-    _resolve_oversample(oversample, fax, nchan) -> Int
+    _resolve_oversample(oversample, ax, nsamples) -> Int
 
-The zero-padding factor to build the search grid at: an explicit positive `Int`
-passes through, `:auto` reads it off the frequency axis.
+The zero-padding factor to build one axis of the search grid at, `ax` the
+axis's `_uniform_axis` and `nsamples` its sample count: an explicit positive
+`Int` passes through, `:auto` reads it off the axis's sparsity. The reasoning
+below is for the frequency axis; the time axis follows the same thresholds, and
+injected fringes on gapped time axes confirm them there (2 to sparsity 1.25, 4
+at sparsity 2, 8 no better than 4).
 
 The padded grid's delay cell is `1/(oversample·n·Δf)` and the main lobe of the
 synthesized delay response is about `1/(n·Δf)` wide, so `oversample` is the
@@ -871,19 +716,19 @@ only at the `HierarchicalMBD` crossover (sparsity 4) does 8 measurably beat 4,
 and by 1–3 points. Below 2 cells the identification collapses — to 20–50% — at
 every signal-to-noise, because it is a grid failure rather than a noise one.
 
-`:auto` is a pure function of the frequency axis, so a recorded `FringeSearch`
-still determines the grid: replaying it on the same data resolves identically.
+`:auto` is a pure function of the axes, so a recorded `FringeSearch` still
+determines the grid: replaying it on the same data resolves identically.
 [`HierarchicalMBD`](@ref) floors its own band and band-center grids at 4
-regardless, and takes only its rate axis from this.
+regardless of the frequency factor.
 """
-function _resolve_oversample(oversample::Symbol, fax::_Axis, nchan::Integer)
+function _resolve_oversample(oversample::Symbol, ax::_Axis, nsamples::Integer)
     oversample === :auto || throw(
         ArgumentError(
             "FringeSearch: oversample must be :auto or a positive Int; got :$(oversample)"
         )
     )
-    (fax.degenerate || nchan <= 0) && return 2
-    sparsity = fax.n / nchan
+    (ax.degenerate || nsamples <= 0) && return 2
+    sparsity = ax.n / nsamples
     return sparsity < 2 ? 2 : sparsity < 3 ? 4 : 8
 end
 function _resolve_oversample(oversample::Integer, ::_Axis, ::Integer)
@@ -893,44 +738,48 @@ function _resolve_oversample(oversample::Integer, ::_Axis, ::Integer)
     return Int(oversample)
 end
 
-# `s` with `oversample` resolved to the Int the grid is actually built at, so
-# everything below `_search_axes` reads a concrete factor.
-_with_oversample(s::FringeSearch, oversample::Int) = FringeSearch(;
-    s.delay_window, s.rate_window, oversample, s.quad_interp, s.algorithm, s.steer_cells, s.readout,
+# The search geometry of `algorithm` for one scan, from the shared `base` axes
+# (`SearchAxes`'s fields but the grid).
+_grid_axes(::FullGrid, freqs, base, opts::FringeSearch, ::Type{C}) where {C} = FullGridAxes(
+    _plan_grid(C, base.nf_pad, base.nt_pad),
+    _window_bins(base.delays, opts.delay_window, base.fax.degenerate),
+    _window_bins(base.rates, opts.rate_window, base.tax.degenerate),
 )
 
-# The hierarchical band geometry for one scan, or `nothing` to run the single
-# full-grid FFT.
-_mbd_axes(::FullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
-
-function _mbd_axes(::HierarchicalMBD, freqs, fax, tax, rates, opts, ::Type{C}) where {C}
-    mbd = _hierarchical_axes(freqs, fax, tax, rates, opts, C)
+function _grid_axes(::HierarchicalMBD, freqs, base, opts::FringeSearch, ::Type{C}) where {C}
+    mbd = _hierarchical_axes(freqs, base, opts, C)
     mbd isa AbstractString && throw(
         ArgumentError("HierarchicalMBD cannot search this scan: $mbd. Use FullGrid() or algorithm = :auto.")
     )
     return mbd
 end
 
-# The hierarchical band geometry, or the reason the axis cannot support one.
-function _hierarchical_axes(freqs, fax, tax, rates, opts, ::Type{C}) where {C}
-    fax.degenerate && return "the frequency axis is degenerate"
-    freqgroups = _detect_freq_groups(freqs, fax.step)
-    length(freqgroups) >= 2 || return "the channels form $(length(freqgroups)) band block(s), not at least two"
-    return _build_mbd_axes(freqs, freqgroups, fax, tax, rates, opts, C)
-end
+_grid_axes(algorithm::Symbol, freqs, base, opts::FringeSearch, ::Type{C}) where {C} =
+    _auto_grid_axes(_resolve_algorithm(algorithm, freqs, base.fax), freqs, base, opts, C)
 
 # `:auto` runs the full grid wherever the hierarchical search cannot run.
-function _maybe_mbd_axes(freqs::AbstractVector, fax::_Axis, tax::_Axis, rates::AbstractVector, opts::FringeSearch, ::Type{C}) where {C}
-    alg = _resolve_algorithm(opts.algorithm, freqs, fax)
-    (opts.algorithm === :auto && alg isa HierarchicalMBD) || return _mbd_axes(alg, freqs, fax, tax, rates, opts, C)
-    mbd = _hierarchical_axes(freqs, fax, tax, rates, opts, C)
-    return mbd isa AbstractString ? nothing : mbd
+_auto_grid_axes(::FullGrid, freqs, base, opts, ::Type{C}) where {C} =
+    _grid_axes(FullGrid(), freqs, base, opts, C)
+
+function _auto_grid_axes(::HierarchicalMBD, freqs, base, opts, ::Type{C}) where {C}
+    mbd = _hierarchical_axes(freqs, base, opts, C)
+    return mbd isa AbstractString ? _grid_axes(FullGrid(), freqs, base, opts, C) : mbd
+end
+
+# The hierarchical band geometry, or the reason the axis cannot support one.
+function _hierarchical_axes(freqs, base, opts::FringeSearch, ::Type{C}) where {C}
+    base.fax.degenerate && return "the frequency axis is degenerate"
+    freqgroups = _detect_freq_groups(freqs, base.fax.step)
+    length(freqgroups) >= 2 || return "the channels form $(length(freqgroups)) band block(s), not at least two"
+    return _build_mbd_axes(freqs, freqgroups, base, opts, C)
 end
 
 function _build_mbd_axes(
         freqs::AbstractVector, freqgroups::Vector{UnitRange{Int}},
-        fax::_Axis, tax::_Axis, rates::AbstractVector{T}, opts::FringeSearch, ::Type{C},
-    ) where {T, C}
+        base, opts::FringeSearch, ::Type{C},
+    ) where {C}
+    (; fax, tax, rates) = base
+    T = real(C)
     Δf = fax.step
     spans = [extrema(view(freqs, b)) for b in freqgroups]
     f_lo = Float64[first(s) for s in spans]
@@ -938,10 +787,11 @@ function _build_mbd_axes(
     all(k -> spans[order[k]][2] < spans[order[k + 1]][1], 1:(length(order) - 1)) ||
         return "two band blocks overlap in frequency"
     maxbins = maximum(round(Int, (hi - lo) / Δf) + 1 for (lo, hi) in spans)
-    # The internal axes are tiny, so oversample them at least 4× regardless of
-    # `opts.oversample` (which still governs the rate axis via `nt_pad`).
-    osb = max(opts.oversample, 4)
-    nfb_pad = _fast_fft_size(osb * maxbins)
+    # Each internal axis is padded by the factor its own sparsity calls for,
+    # at least 4: the in-band axis over the bands' channels, the band-origin
+    # axis over the bands.
+    band_axis = (; origin = 0.0, step = Δf, n = length(freqgroups) * maxbins, degenerate = false)
+    nfb_pad = _fast_fft_size(max(4, _resolve_oversample(opts.oversample, band_axis, length(freqs))) * maxbins)
 
     # Common band-origin grid spacing Δbc: the approximate GCD of the origin
     # offsets. Real layouts mix origin spacings (VGOS: 64/96/192 MHz within and
@@ -959,7 +809,8 @@ function _build_mbd_axes(
         return "the band origins lie on no common grid within $(tol) Hz"
     bc_bin = [round(Int, o / Δbc) + 1 for o in offs]
     allunique(bc_bin) || return "two band origins fall in one band-origin grid bin"
-    nbc_pad = _fast_fft_size(osb * maximum(bc_bin))
+    origin_axis = (; origin = 0.0, step = Δbc, n = maximum(bc_bin), degenerate = false)
+    nbc_pad = _fast_fft_size(max(4, _resolve_oversample(opts.oversample, origin_axis, length(bc_bin))) * maximum(bc_bin))
     # A near-continuum of origin bins means the hierarchy buys nothing (the
     # band-center FFT approaches the full grid).
     nbc_pad <= 65536 || return "the band-origin grid needs $nbc_pad points, over 65536"
@@ -989,59 +840,46 @@ function _build_mbd_axes(
     mbd = collect(fftfreq(nbc_pad, T(1.0 / Δbc)))
     # Plans are pure functions of the padded band/band-center grid sizes (the rate
     # axis reuses the scan's `nt_pad`, which is `length(rates)`) and the compute
-    # type `C`, so build them here, once per scan, and share them across the
-    # workspaces (see `_plan_grid`).
-    nt_pad = length(rates)
+    # type `C`, so build them here, once per scan, and share them across tasks
+    # (see `_plan_grid`).
+    nt_pad = base.nt_pad
     planb = plan_fft(zeros(C, nfb_pad, nt_pad); flags = MEASURE)
     planc = plan_fft(zeros(C, nbc_pad, length(rate_idx)), 1; flags = MEASURE)
-    return _MBDAxes(
-        freqgroups, f_lo, bc_bin, Δbc, nbc_pad, nfb_pad, A, sbd_bin, A / nbc_pad,
+    return MBDAxes(
+        freqgroups, f_lo, bc_bin, nbc_pad, nfb_pad, A, sbd_bin, A / nbc_pad,
         sbd_idx, sbd_val, mbd, rate_idx, rate_val, rate_scan, planb, planc,
     )
 end
 
-# Scratch for the hierarchical path, hung off `FringeWorkspace.mbd` (lazily
-# (re)built when the group geometry changes, like the main workspace). The
-# stage-1/stage-2 FFT plans are carried by `_MBDAxes`, not here.
-mutable struct _MBDWorkspace{C}
-    nfb::Int
-    nt::Int
-    nfreqgroup::Int
-    nsbd::Int
-    nrw::Int
-    nbc::Int
-    Gb::Matrix{C}          # per-band gridding buffer (nfb_pad × nt_pad)
-    Db::Matrix{C}
-    X::Array{C, 3}         # stage-1 outputs, windowed: (nsbd, nrw, nfreqgroup)
-    Mc::Matrix{C}          # stage-2 input (nbc_pad × nrw)
-    Dc::Matrix{C}
+# The hierarchical search's per-task buffers: the per-band gridding buffer and
+# its transform (`nfb_pad × nt_pad`), the windowed stage-1 outputs
+# (SBD row × rate col × band), and the stage-2 input and its transform
+# (`nbc_pad × rate col`).
+struct MBDScratch{M <: AbstractMatrix, A <: AbstractArray{<:Any, 3}}
+    Gb::M
+    Db::M
+    stage1::A
+    Mc::M
+    Dc::M
 end
 
-function _ensure_mbd_workspace!(ws::FringeWorkspace{C}, mx::_MBDAxes, nt_pad::Int) where {C}
-    nsbd = length(mx.sbd_idx)
+function scratch(mx::MBDAxes, ax::SearchAxes, X)
+    C = eltype(X)
     nrw = length(mx.rate_idx)
-    nfreqgroup = length(mx.freqgroups)
-    w = ws.mbd
-    if !(w isa _MBDWorkspace{C}) || w.nfb != mx.nfb_pad || w.nt != nt_pad ||
-            w.nfreqgroup != nfreqgroup || w.nsbd != nsbd || w.nrw != nrw || w.nbc != mx.nbc_pad
-        Gb = zeros(C, mx.nfb_pad, nt_pad)
-        Db = similar(Gb)
-        X = Array{C, 3}(undef, nsbd, nrw, nfreqgroup)
-        Mc = zeros(C, mx.nbc_pad, nrw)
-        Dc = similar(Mc)
-        w = _MBDWorkspace{C}(mx.nfb_pad, nt_pad, nfreqgroup, nsbd, nrw, mx.nbc_pad, Gb, Db, X, Mc, Dc)
-        ws.mbd = w
-    end
-    return w::_MBDWorkspace{C}
+    return MBDScratch(
+        similar(X, C, (mx.nfb_pad, ax.nt_pad)), similar(X, C, (mx.nfb_pad, ax.nt_pad)),
+        similar(X, C, (length(mx.sbd_idx), nrw, length(mx.freqgroups))),
+        similar(X, C, (mx.nbc_pad, nrw)), similar(X, C, (mx.nbc_pad, nrw)),
+    )
 end
 
 # Stage 2 for one SBD row: scatter the bands onto the Δbc grid and FFT along it
 # (dim 1) → the (MBD, rate) plane in `w.Dc`.
-function _stage2_plane!(w::_MBDWorkspace{C}, mx::_MBDAxes, sj::Int) where {C}
+function _stage2_plane!(w::MBDScratch, mx::MBDAxes, sj::Int)
     Mc = w.Mc
-    fill!(Mc, zero(C))
-    for b in axes(w.X, 3), rj in axes(w.X, 2)
-        Mc[mx.bc_bin[b], rj] += w.X[sj, rj, b]
+    fill!(Mc, zero(eltype(Mc)))
+    for b in axes(w.stage1, 3), rj in axes(w.stage1, 2)
+        Mc[mx.bc_bin[b], rj] += w.stage1[sj, rj, b]
     end
     mul!(w.Dc, mx.planc, Mc)
     return w.Dc
@@ -1050,34 +888,26 @@ end
 # One (MBD row, rate col) value of the stage-2 sum for an arbitrary SBD row —
 # the direct nfreqgroup-term sum, matching the FFT's index phase exactly. Used for
 # quad refinement along the SBD axis without rebuilding whole planes.
-function _stage2_value(w::_MBDWorkspace{C}, mx::_MBDAxes, sj::Int, m::Int, rj::Int) where {C}
-    T = real(C)
-    acc = zero(C)
+function _stage2_value(w::MBDScratch, mx::MBDAxes, sj::Int, m::Int, rj::Int)
+    T = real(eltype(w.stage1))
+    acc = zero(eltype(w.stage1))
     ph = -2π * (m - 1) / mx.nbc_pad
-    for b in axes(w.X, 3)
-        acc += w.X[sj, rj, b] * cis(T(ph * (mx.bc_bin[b] - 1)))
+    for b in axes(w.stage1, 3)
+        acc += w.stage1[sj, rj, b] * cis(T(ph * (mx.bc_bin[b] - 1)))
     end
     return acc
 end
 
-# The hierarchical search core (same contract as the full-path body of
-# `_baseline_fringe_search`: identical Detection semantics and SNR/noise
-# conventions).
-function _mbd_fringe_search(
-        X::AbstractMatrix{C}, Wm::AbstractMatrix,
+# The hierarchical search: per-band FFTs, then an FFT across band origins, with
+# the multi-band delay ambiguity resolved on the exact matched filter. Returns
+# the same peak tuple as the full-grid `_rough_peak`.
+function _rough_peak(
+        mx::MBDAxes, w::MBDScratch, X::AbstractMatrix{C}, Wm::AbstractMatrix,
         freqs::AbstractVector, times::AbstractVector, f0::Real, t0::Real,
-        ax::_SearchAxes, ws::FringeWorkspace, opts::FringeSearch,
-        family_cells::Real,
+        ax::SearchAxes, opts::FringeSearch,
     ) where {C}
-    check_layer_axes(X, Wm)
-    _check_coord(X, 1, freqs)
-    _check_coord(X, 2, times)
     T = real(C)
-    mx = ax.mbd
     tax = ax.tax
-    nt_pad = ax.nt_pad
-    w = _ensure_mbd_workspace!(ws, mx, nt_pad)
-    nfreqgroup = w.nfreqgroup
 
     # Stage 1: per band, grid + 2-D FFT (in-band delay × rate); keep the windowed
     # (SBD row, rate col) block.
@@ -1085,37 +915,42 @@ function _mbd_fringe_search(
     for bi in eachindex(mx.freqgroups)
         Wsum = _grid!(w.Gb, X, Wm, freqs, times, mx.freqgroups[bi], mx.f_lo[bi], ax.fax, tax, Wsum)
         mul!(w.Db, mx.planb, w.Gb)
-        for (rj, l) in zip(axes(w.X, 2), mx.rate_idx),
-                (sj, k) in zip(axes(w.X, 1), mx.sbd_idx)
-            w.X[sj, rj, bi] = w.Db[k, l]
+        for (rj, l) in zip(axes(w.stage1, 2), mx.rate_idx),
+                (sj, k) in zip(axes(w.stage1, 1), mx.sbd_idx)
+            w.stage1[sj, rj, bi] = w.Db[k, l]
         end
     end
-    Wsum > 0 || return _invalid_detection(T)
+    Wsum > 0 || return nothing
 
     # Stage 2: scan the (SBD, MBD, rate) cube for the windowed peak.
-    nsbd = w.nsbd
+    nsbd, nrw = size(w.stage1, 1), size(w.stage1, 2)
     nbc = mx.nbc_pad
     A = mx.ambig
     lo, hi = opts.delay_window
-    peak = -one(T)
+    peak2 = -one(T)
     ps = pm = pr = 0
+    half_row = mx.sbd_bin / 2
     for sj in eachindex(mx.sbd_val)
         Dc = _stage2_plane!(w, mx, sj)
         sv = mx.sbd_val[sj]
         for rj in mx.rate_scan, m in axes(Dc, 1)
-            a = abs(Dc[m, rj])
-            a > peak || continue
+            a2 = abs2(Dc[m, rj])
+            a2 > peak2 || continue
             # Total-delay candidate: the MBD unfolded to the branch nearest this
-            # SBD row; only cells whose unfolded delay is in the window compete.
+            # SBD row. A cell is the matched filter at that delay only when the
+            # delay lies in this row; where the ambiguity A exceeds the in-band
+            # resolution, the nearest branch can sit far down the row's in-band
+            # response. Only in-row, in-window delays compete.
             du = mx.mbd[m] + A * round((sv - mx.mbd[m]) / A)
-            (lo <= du <= hi) || continue
-            peak = a
+            (abs(du - sv) <= half_row && lo <= du <= hi) || continue
+            peak2 = a2
             ps = sj
             pm = m
             pr = rj
         end
     end
-    peak >= 0 || return _invalid_detection(T)
+    peak2 >= 0 || return nothing
+    peak = sqrt(peak2)
 
     # Refinement. Rebuild the winning plane (the loop reused the buffers), then
     # quad-refine MBD (periodic → wrapped neighbors), rate, and SBD.
@@ -1123,19 +958,17 @@ function _mbd_fringe_search(
     mbd_ref = mx.mbd[pm]
     rate_ref = mx.rate_val[pr]
     sbd_ref = mx.sbd_val[ps]
-    rate_bin = tax.degenerate ? zero(T) : T(1 / (nt_pad * tax.step))
-    if opts.quad_interp
-        ym = abs(Dc[_wrap(pm - 1, nbc), pr])
-        yp = abs(Dc[_wrap(pm + 1, nbc), pr])
-        mbd_ref += _quad_offset(ym, peak, yp) * mx.mbd_bin
-        if !tax.degenerate && 1 < pr < w.nrw
-            rate_ref += _quad_offset(abs(Dc[pm, pr - 1]), peak, abs(Dc[pm, pr + 1])) * rate_bin
-        end
-        if 1 < ps < nsbd
-            ym = abs(_stage2_value(w, mx, ps - 1, pm, pr))
-            yp = abs(_stage2_value(w, mx, ps + 1, pm, pr))
-            sbd_ref += _quad_offset(ym, peak, yp) * mx.sbd_bin
-        end
+    rate_bin = _rate_bin(ax)
+    ym = abs(Dc[_wrap(pm - 1, nbc), pr])
+    yp = abs(Dc[_wrap(pm + 1, nbc), pr])
+    mbd_ref += _quad_offset(ym, peak, yp) * mx.mbd_bin
+    if !tax.degenerate && 1 < pr < nrw
+        rate_ref += _quad_offset(abs(Dc[pm, pr - 1]), peak, abs(Dc[pm, pr + 1])) * rate_bin
+    end
+    if 1 < ps < nsbd
+        ym = abs(_stage2_value(w, mx, ps - 1, pm, pr))
+        yp = abs(_stage2_value(w, mx, ps + 1, pm, pr))
+        sbd_ref += _quad_offset(ym, peak, yp) * mx.sbd_bin
     end
 
     # Ambiguity arbitration: candidate total delays mbd_ref + k·A near the SBD
@@ -1149,34 +982,21 @@ function _mbd_fringe_search(
         kmin = kmax = round(Int, (clamp(sbd_ref, lo, hi) - mbd_ref) / A)
     end
     delay = mbd_ref + kmin * A
-    Dref = _exact_matched_filter(X, freqs, times, f0, t0, delay, rate_ref)
-    for k in (kmin + 1):kmax
-        d = mbd_ref + k * A
-        Dk = _exact_matched_filter(X, freqs, times, f0, t0, d, rate_ref)
-        if abs(Dk) > abs(Dref)
-            Dref = Dk
-            delay = d
+    if kmax > kmin
+        best = -one(T)
+        for k in kmin:kmax
+            d = mbd_ref + k * A
+            a = abs(_exact_matched_filter(X, freqs, times, f0, t0, d, rate_ref))
+            if a > best
+                best = a
+                delay = d
+            end
         end
     end
 
-    # Final refinement on the exact matched filter (scalloping-free), shared with
-    # the full path. The stage-2 FFT and the ambiguity arbitration above have
-    # located the main lobe and its correct alias branch; `_polish_peak_exact!`
-    # then finds the sub-cell (delay, rate) peak of the true objective, its
-    # half-bin probes re-centering any residual left by the Δbc-grid
-    # quantization, and refines the rate on the exact objective rather than the
-    # biased stage-2 grid.
-    if opts.quad_interp
-        pk = _polish_peak_exact!(
-            X, freqs, times, f0, t0, delay, rate_ref;
-            delay_bin = mx.mbd_bin,
-            rate_bin,
-            refine_delay = true, refine_rate = !tax.degenerate,
-        )
-        delay, rate_ref, Dref = pk.delay, pk.rate, pk.Dref
-    end
-
-    return _detection(Dref, delay, rate_ref, Wsum, family_cells)
+    # The exact-filter polish then re-centers any residual left by the Δbc-grid
+    # quantization and refines the rate off the biased stage-2 grid.
+    return (; delay, rate = rate_ref, delay_bin = mx.mbd_bin, rate_bin, Wsum)
 end
 
 # ── False-fringe statistics + the delay–rate map extractor ─────────────────────
@@ -1186,14 +1006,14 @@ end
 # rate resolution 1/(time span), so cells-per-axis = window span / resolution,
 # clamped to [1, n gridded samples] (zero-pad `oversample` refines the peak but
 # adds no independent cells). A degenerate axis contributes a factor 1.
-_search_cells(ax::_SearchAxes, opts::FringeSearch) = _search_cells(ax.fax, ax.tax, opts)
+_search_cells(ax::SearchAxes, opts::FringeSearch) = _search_cells(ax.fax, ax.tax, opts)
 _search_cells(freqs::AbstractVector, times::AbstractVector, opts::FringeSearch) =
     _search_cells(_uniform_axis(freqs), _uniform_axis(times), opts)
 
 # Effective independent (delay, rate) cells inside the search window — the
 # null-hypothesis trial count behind `fringe_pfa`. Depends only on the axis
 # geometry and the windows, not on the FFT plan, so it is cheap to recompute
-# from `freqs`/`times` without building a `_SearchAxes`.
+# from `freqs`/`times` without building a `SearchAxes`.
 function _search_cells(fax::_Axis, tax::_Axis, opts::FringeSearch)
     nd = fax.degenerate ? 1.0 :
         clamp((opts.delay_window[2] - opts.delay_window[1]) * fax.n * fax.step, 1.0, Float64(fax.n))
@@ -1251,18 +1071,17 @@ DimensionalData.@dim FringeRate "Fringe rate (Hz)"
 """
     FringeSearchMap
 
-The windowed delay–rate matched-filter surface of one visibility block, produced
-by [`baseline_fringe_map`](@ref) and [`fringe_search_map`](@ref) — the classic
-false-fringe diagnostic. The coordinates, map and detection are at the search's
-compute precision, the real type of the visibilities. Fields:
+The windowed delay–rate matched-filter surface of one cross baseline, produced
+by [`fringe_search_map`](@ref) — the classic false-fringe diagnostic. The
+coordinates, map and detection are at the search's compute precision, the real
+type of the visibilities. Fields:
 
 - `snr` — `DimArray` of `|D| / noise` over `(FringeDelay, FringeRate)` (s, Hz;
   the in-window grid, ascending), in the same units as the detection's `snr`,
   so the map's peak sits at ≈ `detection.snr`. Its `refdims` name the scan,
-  baseline and feed pair when the map came from [`fringe_search_map`](@ref).
-- `detection` — the refined peak, exactly as [`baseline_fringe_search`](@ref)
-  returns it.
-- `ncells` — effective number of independent search cells (see `fringe_pfa`).
+  baseline and feed pair.
+- `detection` — the refined peak, as the scan's fringe search measures it.
+- `ncells` — the false-alarm family of `pfa` (see `fringe_pfa`).
 - `pfa` — `fringe_pfa(detection.snr, ncells)`.
 """
 struct FringeSearchMap{S, Det}
@@ -1272,31 +1091,6 @@ struct FringeSearchMap{S, Det}
     pfa::Float64
 end
 
-"""
-    baseline_fringe_map(plane, f0, t0; opts = FringeSearch(), workspace = nothing)
-        -> FringeSearchMap
-
-Compute the full delay–rate SNR surface for one visibility block — the
-brute-force common-Δf grid/FFT ([`FullGrid`](@ref)), returning the windowed
-`|D|` plane (in SNR units) instead of only the peak. The PLANE is always the
-full grid — showing the complete sidelobe/alias structure is the point of the
-diagnostic — while the embedded `detection` honors `opts.algorithm`, so it is
-identical to what [`baseline_fringe_search`](@ref) (and the solver) returns. A
-diagnostic (a full-grid FFT per call — on VGOS-style axes this single plane is
-much more expensive than the hierarchical search that produced the solution),
-not a hot path. `ncells` and `pfa` are those of this one search.
-"""
-function baseline_fringe_map(
-        plane::AbstractDimStack, f0::Real, t0::Real;
-        opts::FringeSearch = FringeSearch(),
-        workspace::Union{Nothing, FringeWorkspace} = nothing,
-    )
-    freqs, times = _plane_axes(plane)
-    ws = something(workspace, FringeWorkspace(eltype(plane[:vis])))
-    X, Wm = _gather_plane!(ws, plane)
-    return _fringe_map(X, Wm, freqs, times, f0, t0, opts, ws, nothing)
-end
-
 # Explicit lookups: an empty map would otherwise infer a different lookup type.
 _ascending(x) = DimensionalData.Lookups.Sampled(
     x; order = DimensionalData.Lookups.ForwardOrdered(), span = DimensionalData.Lookups.Irregular(),
@@ -1304,33 +1098,29 @@ _ascending(x) = DimensionalData.Lookups.Sampled(
 )
 _snr_map(snr, delays, rates) = DimArray(snr, (FringeDelay(_ascending(delays)), FringeRate(_ascending(rates))); name = :snr)
 
-# `family_cells` is the false-alarm family of the detection's `pfa`; `nothing`
-# takes this one search's cells.
-function _fringe_map(X, Wm, freqs, times, f0, t0, opts::FringeSearch, ws::FringeWorkspace, family_cells)
-    C = eltype(X)
-    T = real(C)
-    ax = _search_axes(freqs, times, opts, C)              # detection axes (honor opts.algorithm)
-    axf = isnothing(ax.mbd) ? ax :                       # plane axes: always the full grid
-        _search_axes(freqs, times, FringeSearch(; opts.delay_window, opts.rate_window, opts.oversample, opts.quad_interp, algorithm = FullGrid(), opts.steer_cells, opts.readout), C)
-    ncells = something(family_cells, _search_cells(axf, opts))
-    _ensure_workspace!(ws, C, axf.nf_pad, axf.nt_pad)
-    Wsum = _grid_visibilities!(ws, X, Wm, freqs, times, axf)
+# The full-grid axes a map is drawn on: the search's own when it runs the full grid.
+_map_axes(ax::SearchAxes{<:Any, <:FullGridAxes}, freqs, times, opts) = ax
+_map_axes(ax::SearchAxes{T}, freqs, times, opts) where {T} = _search_axes(freqs, times, opts, complex(T), FullGrid())
+
+# The delay–rate map of the weighted plane `(X, Wm)` and its detection, `pfa`
+# over `ncells` trials. The map is always the full grid — the complete sidelobe
+# and alias structure is the point of the diagnostic — while the detection is
+# that of `opts.algorithm`, read off the map's own plane when that is the full
+# grid. On a hierarchical axis the full-grid plane costs far more than the search.
+function _fringe_map(X, Wm, freqs, times, f0, t0, opts::FringeSearch, ncells::Real)
+    T = real(eltype(X))
+    _check_plane(X, Wm, freqs, times)
+    ax = _search_axes(freqs, times, opts, eltype(X))
+    axf = _map_axes(ax, freqs, times, opts)
+    ws = FringeWorkspace(X, Wm, X -> scratch(axf.grid, axf, X))
+    Wsum = _transform!(ws.scratch, axf.grid, X, Wm, freqs, times, axf)
     Wsum > 0 || return FringeSearchMap(_snr_map(zeros(T, 0, 0), T[], T[]), _invalid_detection(T), ncells, NaN)
-    D = ws.D
-    mul!(D, axf.plan, ws.G)
-
-    # In-window bins of each conjugate axis, in ascending coordinate order (the
-    # fftfreq vectors are in FFT order [0, +…, −…]).
-    kidx = [k for k in eachindex(axf.delays) if _in_window(axf.delays[k], opts.delay_window, axf.fax.degenerate)]
-    lidx = [l for l in eachindex(axf.rates) if _in_window(axf.rates[l], opts.rate_window, axf.tax.degenerate)]
-    sort!(kidx; by = k -> axf.delays[k])
-    sort!(lidx; by = l -> axf.rates[l])
-    inv_noise = inv(sqrt(Wsum))
-    snrmap = _snr_map(abs.(D[kidx, lidx]) .* inv_noise, axf.delays[kidx], axf.rates[lidx])
-
-    # The refined peak, via the standard search (re-grids + re-FFTs the same data
-    # in `ws` — the map above is already copied out, and reusing the search keeps
-    # the peak/refinement logic in one place).
-    det = _baseline_fringe_search(X, Wm, freqs, times, f0, t0, ax, ws, opts, ncells)
+    delay_bins = sort(axf.grid.delay_bins; by = k -> axf.delays[k])
+    rate_bins = sort(axf.grid.rate_bins; by = l -> axf.rates[l])
+    snr = abs.(view(ws.scratch.D, delay_bins, rate_bins)) .* inv(sqrt(Wsum))
+    snrmap = _snr_map(snr, axf.delays[delay_bins], axf.rates[rate_bins])
+    peak = ax === axf ? _plane_peak(ws.scratch.D, axf.grid, axf, Wsum) :
+        _rough_peak(ax.grid, scratch(ax.grid, ax, X), X, Wm, freqs, times, f0, t0, ax, opts)
+    det = _polished_detection(ws, peak, freqs, times, f0, t0, ncells)
     return FringeSearchMap(snrmap, det, ncells, fringe_pfa(det.snr, ncells))
 end

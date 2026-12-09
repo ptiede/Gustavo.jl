@@ -88,9 +88,7 @@ finite, and its weight is finite and positive. Flags and weights are
 independent, so clearing a flag restores a sample at the weight it already
 carried.
 
-[`baseline_fringe_search`](@ref) performs this search for one block, given a
-`DimStack` over `(Frequency, Ti)` with `:vis`, `:weights` and `:flags` layers.
-`fit(FringeSearch(...), ps)` applies it to every cross baseline and feed pair of a
+`fit(FringeSearch(...), ps)` performs this search on every cross baseline and feed pair of a
 scan group, joining each baseline's spectral windows into one plane so the
 delay search spans them all; autocorrelations are excluded. Each search returns a [`Detection`](@ref),
 holding ``\hat\tau``, ``\hat{\dot r}``, ``\hat\varphi``, ``\hat A``, a
@@ -162,8 +160,7 @@ referred directly to ``(f_0, t_0)``, so no grid-origin rotation enters the
 result.
 
 ``P`` therefore controls which local maximum the refinement starts in, not the
-precision with which that maximum is then located. Setting
-`quad_interp = false` disables the refinement and reports the grid cell itself.
+precision with which that maximum is then located.
 
 ### Multi-band aliasing
 
@@ -215,10 +212,13 @@ exceeds ``P = 4`` by one to three percentage points. At ``P = 1``
 identification fails at all signal-to-noise ratios, the failure being geometric
 rather than statistical. See [`_resolve_oversample`](@ref).
 
-The cost is ``O(P^2)``, the grid being ``PN \times PM``, so ``P = 8`` is about
-sixteen times the work of ``P = 2``. An explicit positive integer overrides
-`:auto`. Since `:auto` is a function of the frequency axis alone, replaying a
-recorded [`FringeSearch`](@ref) on the same data reproduces the same grid.
+The time axis is padded by its own factor, read the same way from its own
+sparsity, so contiguous integrations get ``P = 2`` whatever the frequency axis
+needs. Injected fringes on gapped time axes follow the same thresholds:
+``P = 2`` holds to a sparsity of 1.25, and at sparsity 2 ``P = 4`` is needed and
+``P = 8`` adds nothing. An explicit positive integer overrides `:auto` on both
+axes. Since `:auto` is a function of the axes alone, replaying a recorded
+[`FringeSearch`](@ref) on the same data reproduces the same grid.
 
 The `delay_window` and `rate_window` restrict where the peak is sought. They do
 not reduce the cost of the FFT, which spans the whole plane in either case;
@@ -258,9 +258,10 @@ candidate is then refined as on the full-grid path.
 `algorithm = :auto` (the default) selects `HierarchicalMBD` when the common
 grid would exceed four times the occupied channel count, on a sorted,
 non-degenerate axis, and `FullGrid` otherwise. Contiguous data takes the full
-grid; sparse layouts take the hierarchical path. `HierarchicalMBD` reverts to
-the full grid where the band geometry cannot support the factorization, in
-particular on an axis with fewer than two bands. Both paths use the same noise
+grid; sparse layouts take the hierarchical path, and `:auto` runs the full grid
+where the band geometry cannot support the factorization, in particular on an
+axis with fewer than two bands. An explicit `HierarchicalMBD()` throws there
+instead. Both paths use the same noise
 and detection statistics, so their detections are directly comparable.
 
 ### Per-window readout
@@ -946,8 +947,9 @@ m = fringe_search_map(fr, g; baseline = ("AA", "LM"), feeds = (1, 1))
 plot_fringe_search(m)
 ```
 
-[`baseline_fringe_map`](@ref) computes the same surface from a single
-visibility plane.
+`fringe_search_map(FringeSearch(...), g; baseline, feeds)` draws the surface
+without a prior search: it gathers and searches that one cell only, and its
+`pfa` is over that one search's cells rather than the scan's family.
 
 [`coherence_report`](@ref) measures how much amplitude coherent averaging
 loses, η = |Σ w·V| / Σ(w·|V|), against time-averaging interval and

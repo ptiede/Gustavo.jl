@@ -437,24 +437,31 @@ end
 
 """
     fringe_search_map(det, group; baseline = nothing, feeds = nothing) -> FringeSearchMap
+    fringe_search_map(search::FringeSearch, group; baseline, feeds) -> FringeSearchMap
 
-The delay–rate search surface of one cross baseline of `group`, the scan
-(`groupby(ps, ByScan())`) whose search gave `det`, one detection stack of
-`fit(FringeSearch(...), ps)`: the search `det` records, with the same
-[`FringeSearch`](@ref) options, keeping the whole windowed matched-filter plane
-in SNR units instead of only its peak. A real fringe is a single sharp peak far
-above the sidelobes (`pfa ≪ 1`); a false fringe barely clears them.
+The delay–rate search surface of one cross baseline of `group`, one scan
+(`groupby(ps, ByScan())`): the matched-filter plane in SNR units over the
+search windows, beside the refined peak. A real fringe is a single sharp peak
+far above the sidelobes (`pfa ≪ 1`); a false fringe barely clears them.
 
 - `baseline` — a station-name pair such as `("A1", "A3")`, in either order.
 - `feeds` — a feed-index pair such as `(1, 1)`.
 
-Either one left out is the scan's strongest cell in `det` that matches the
-other. The map's `pfa` is over the scan's search family, as `det` records it,
-so it compares with `det.pfa` and `Stationization.pfa_max`. The detection
-phase is referenced to the scan's mean time.
+From detections, `det` is one detection stack of `fit(FringeSearch(...), ps)`,
+the search of `group`'s scan: the map reruns that search with the same
+[`FringeSearch`](@ref) options. Either keyword left out is the scan's strongest
+cell in `det` that matches the other. The map's `pfa` is over the scan's search
+family, as `det` records it, so it compares with `det.pfa` and
+`Stationization.pfa_max`. It reproduces the recorded detection only for the
+data that was searched: pass the group with the same flags, weights and
+corrections.
 
-The map reproduces the recorded detection only for the data that was searched:
-pass the group with the same flags, weights and corrections.
+From a `FringeSearch`, no prior search is needed: the named cell alone is
+gathered and searched, and both keywords are required. The map's `pfa` is over
+that one search's cells, so it is no larger than a scan search would record
+for the same peak.
+
+The detection phase is referenced to the scan's mean time.
 """
 function fringe_search_map(
         det::AbstractDimStack, group::XRadio.ProcessingSet; baseline = nothing, feeds = nothing,
@@ -463,16 +470,30 @@ function fringe_search_map(
     scan = _group_scan(group)
     scan == meta.scan || throw(ArgumentError("the detections are of scan $(meta.scan), the group of scan $scan"))
     baseline, feeds = _strongest_cell(det, baseline, feeds)
-    gc = _GroupCells(group, meta.geom)
+    return _cell_map(meta.search, group, meta.geom, meta.ncells, baseline, feeds)
+end
+
+function fringe_search_map(search::FringeSearch, group::XRadio.ProcessingSet; baseline, feeds)
+    geom = DataGeometry(group)
+    return _cell_map(search, group, geom, nothing, baseline, feeds)
+end
+
+# The map of the cell `(baseline, feeds)` of `group`, `pfa` over `ncells`
+# trials (`nothing`: that one search's cells).
+function _cell_map(search::FringeSearch, group, geom::DataGeometry, ncells, baseline, feeds)
+    scan = _group_scan(group)
+    gc = GroupCells(group, geom)
     j = findfirst(p -> p == baseline || p == reverse(baseline), gc.antenna_pairs)
     isnothing(j) && throw(
         ArgumentError("$(baseline) is not a cross baseline of scan $scan; it holds $(join(gc.antenna_pairs, ", "))")
     )
     q = findfirst(==(feeds), gc.feeds)
     isnothing(q) && throw(ArgumentError("scan $scan holds no feed pair $(feeds); it holds $(join(gc.feeds, ", "))"))
-    ws = FringeWorkspace(eltype(first(first(gc.layers))))
-    X, Wm = _gather_cell!(ws, gc, j, q)
-    m = _fringe_map(X, Wm, gc.freqs, gc.times, meta.geom.f0, meta.epoch, meta.search, ws, meta.ncells)
+    X, Wm = _plane_buffers(gc)
+    _gather_cell!(X, Wm, gc, j, q)
+    epoch = sum(gc.times) / length(gc.times)
+    cells = something(ncells, _search_cells(gc.freqs, gc.times, search))
+    m = _fringe_map(X, Wm, gc.freqs, gc.times, geom.f0, epoch, search, cells)
     refdims = (
         _scan_dim([scan]), _antenna_pair_dim([gc.antenna_pairs[j]]),
         FeedPair(DimensionalData.Lookups.Categorical([gc.feeds[q]]; order = DimensionalData.Lookups.Unordered())),

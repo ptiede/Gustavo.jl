@@ -7,6 +7,7 @@
 # Shared usings/aliases (CAL/FP) and the `_coherence` metric.
 include("pipeline_helpers.jl")
 @isdefined(_build_fringe_ps) || include("synthetic_ps.jl")
+@isdefined(search_plane) || include("plane_search.jl")
 
 # Coherence of every cross-baseline product of a corrected set whose feed pair
 # satisfies `keep`.
@@ -636,7 +637,7 @@ end
     ps, _ = _build_fringe_ps(nspw = 4, nchan = 8, spw_sep = 1.5e8)
     geom = CAL.DataGeometry(ps)
     ax = FP._search_axes(geom.channel_freqs, geom.times, FP.FringeSearch(), ComplexF64)
-    @test ax.mbd !== nothing
+    @test ax.grid isa FP.MBDAxes
 
     gauge = PinAntenna(1)
     sols = _fit_chain(
@@ -656,8 +657,8 @@ end
 @testset "Threaded per-baseline search ≡ serial, and stage timers" begin
     ps, _ = _build_fringe_ps()
     geom = CAL.DataGeometry(ps)
-    det1 = FP.search_scan(ps, geom, FP.FringeSearch(); executor = SerialScheduler())
-    det4 = FP.search_scan(ps, geom, FP.FringeSearch(); executor = DynamicScheduler(; nchunks = 4))
+    det1 = scan_search(ps, geom; executor = SerialScheduler())
+    det4 = scan_search(ps, geom; executor = DynamicScheduler(; nchunks = 4))
     @test all(k -> isequal(parent(det1[k]), parent(det4[k])), keys(det1))
 
     # Stage timers land in the solution info and print; the progress callback

@@ -213,7 +213,7 @@ end
     for n in (:segment_groups, :is_fixed_hyper, :remap_gauge, :validate_gain_model)
         @test !Base.ispublic(Gustavo.Calibration, n)
     end
-    for n in (:fringe_plane, :solve_adhoc, :AbstractSearchAlgorithm, :_mbd_axes)
+    for n in (:solve_adhoc, :AbstractSearchAlgorithm, :FringeWorkspace, :search_scan)
         @test !Base.ispublic(Gustavo.Fring, n)
     end
     @test !(:nparams_per_block in names(Gustavo.Calibration))
