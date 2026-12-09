@@ -269,7 +269,7 @@ and detection statistics, so their detections are directly comparable.
 
 ### Per-window readout
 
-`FringeSearch(; readout = PerSpectralWindow())` also measures each spectral
+A search of a scan with two or more spectral windows also measures each
 window ``s`` at the joint peak ``(\hat\tau, \hat{\dot r})``. Each window's
 delay ``\tau_s`` maximizes its own matched filter at the joint rate,
 
@@ -282,7 +282,8 @@ by the same Newton step as the joint peak with the rate held fixed, started at
 window. The window's phase is
 ``\arg D_s(\tau_s)``, referred to its mean frequency ``f_s`` and the epoch
 ``t_0``; its amplitude and SNR are ``|D_s|/\sum w`` and
-``|D_s|/\sqrt{\sum w}``, with the sums over the window's samples.
+``|D_s|/\sqrt{\sum w}``, with the sums over the window's samples. A
+single-channel window has no delay, only a phase, amplitude and SNR.
 
 The joint detection is not changed, so every window shares its rate and
 `pfa`. When the windows are aligned, the joint matched filter is the coherent
@@ -608,11 +609,12 @@ is recorded and is not used as a threshold.
 
 ### [Phase per frequency segment](@id fringe-window-phase)
 
-A component split in frequency (`PerSpectralWindow`, `FreqGroups`) takes each
-detection in the segment its searched channels fall in, so each segment is
-searched on its own, for example by grouping each scan's spectral windows
-apart. A detection whose channels span several segments of a component is an
-error. A `Delay` or `Rate` so split gives each segment its own columns. A
+When a delay or phase component is split in frequency (`PerSpectralWindow`,
+`FreqGroups`), the closure reads each detection's delays and phases per
+spectral window, from the [per-window readout](@ref "Per-window readout"), and
+places each in the segment its window's channels fall in; a search of one
+window is placed whole. Channels spanning several segments of a component
+are an error. A `Delay` or `Rate` so split gives each segment its own columns. A
 `ConstantTerm` phase is fit only so split: one across the band is rejected,
 since the source phase absorbs it.
 
@@ -701,11 +703,11 @@ delays; the closure sets each station's window delays to sum to zero over the
 windows (rule 2 of [Gauge freedom](@ref)), so the band-wide delay carries it,
 and its change from scan to scan is the measurement.
 
-A search across the whole band with a [per-window readout](@ref "Per-window
-readout") gives the same rows without searching each window on its own:
+A search across the whole band gives the same rows from its [per-window
+readout](@ref "Per-window readout") without searching each window on its own:
 
 ```julia
-dets = fit(FringeSearch(; readout = PerSpectralWindow()), ps)
+dets = fit(FringeSearch(), ps)
 sol = fit(FringeClosure(; model, gauge = PinAntenna("A1", "A2")), dets)
 ```
 

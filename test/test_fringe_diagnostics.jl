@@ -53,8 +53,8 @@
         d = first(dets)
         p, f = first(lookup(d, Gustavo.AntennaPair)), first(lookup(d, Gustavo.FeedPair))
         cell = det[Gustavo.Scan(At(metadata(d).scan)), Gustavo.AntennaPair(At(p)), Gustavo.FeedPair(At(f))]
-        src = d[Gustavo.AntennaPair(At(p)), Gustavo.FeedPair(At(f))]
-        @test cell.snr == src.snr && cell.delay == src.delay
+        src = (Gustavo.AntennaPair(At(p)), Gustavo.FeedPair(At(f)))
+        @test cell.snr == d.snr[src...] && cell.delay == d.delay[src...]
     end
 
     @testset "cat_scans combines per-scan results" begin

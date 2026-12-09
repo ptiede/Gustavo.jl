@@ -254,7 +254,7 @@ function scan_antenna_terms(model, layout, θ, ti::Integer, antennas)
 end
 
 """
-    steer_scan(gc::GroupCells, geom, params::FringeSearch, predicted; windows, executor, t0) -> DimStack
+    steer_scan(gc::GroupCells, geom, params::FringeSearch, predicted; executor) -> DimStack
 
 Measure every cross cell of a scan group (`gc`, see [`search_scan`](@ref)) at the delay and rate a station
 solution predicts for it (`τ_{a,fa} − τ_{b,fb}`, and the same difference in
@@ -267,17 +267,16 @@ collapses from the search plane's ~1e4 cells to the `params.steer_cells`
 covering the prediction's uncertainty, so the SNR needed to clear a given
 false-alarm probability drops by roughly 1.5σ.
 
-The result is laid out as [`search_scan`](@ref)'s, per-window readout
-included, and its SNR is the search's `|D|/√Σw`, so steered and blind
-detections are comparable. A cell is not `valid` where it holds no usable
+The result is laid out as [`search_scan`](@ref)'s, per-window layers and
+metadata included (`ncells` is `params.steer_cells`), and its SNR is the
+search's `|D|/√Σw`, so steered and blind detections are comparable. A cell is not `valid` where it holds no usable
 data or either station's feed has no prediction.
 """
 function steer_scan(
-        gc::GroupCells, geom::DataGeometry, params::FringeSearch, predicted;
-        windows, executor, t0::Real,
+        gc::GroupCells, geom::DataGeometry, params::FringeSearch, predicted; executor,
     )
     station(x, a, f) = x[AntennaName(At(a)), Feed(At(f))]
-    return _measure_cells(gc, windows, geom.f0, t0, executor, _ -> nothing) do _, lik, j, q
+    return _measure_cells(gc, geom, params.steer_cells, executor, _ -> nothing) do _, lik, j, q
         a, b = gc.antenna_pairs[j]
         fa, fb = gc.feeds[q]
         delay = station(predicted.delay, a, fa) - station(predicted.delay, b, fb)

@@ -141,10 +141,11 @@ end
     )
 end
 
-@testset "fringe closure: a detection spanning several windows is rejected" begin
+@testset "fringe closure: a window spanning several segments is rejected" begin
     ps, _ = _window_ps(; nscans = 1)
-    @test_throws "span 4 frequency segments" fit(
-        FringeClosure(; model = _window_model(), gauge = PinAntenna(1)), fit(FringeSearch(), ps),
+    @test_throws "frequency segments of the component phase.phase" fit(
+        FringeClosure(; model = _window_model(; phase_frequency = ChannelBlocks(2)), gauge = PinAntenna(1)),
+        fit(FringeSearch(), ps),
     )
 end
 
@@ -266,7 +267,7 @@ function _readout_ps(; misalign, noise, nant = 4, nspw = 4, nchan = 16, seed = 3
     return ps
 end
 
-_readout_search(ps) = only(fit(FringeSearch(; readout = PerSpectralWindow()), ps))
+_readout_search(ps) = only(fit(FringeSearch(), ps))
 
 # The joint SNR over the windows' SNRs added in quadrature, the SNR a coherent
 # sum over the windows reaches.
@@ -287,7 +288,7 @@ end
         @test maximum(abs, rem2pi.(joint.window_phase[window] .- single.phase, RoundNearest)) < 1.0e-4
         @test joint.window_snr[window] ≈ single.snr rtol = 1.0e-4
     end
-    hierarchical = only(fit(FringeSearch(; readout = PerSpectralWindow(), algorithm = Gustavo.Fring.HierarchicalMBD()), ps))
+    hierarchical = only(fit(FringeSearch(; algorithm = Gustavo.Fring.HierarchicalMBD()), ps))
     @test hierarchical.window_delay ≈ joint.window_delay atol = 1.0e-15
     @test maximum(abs, rem2pi.(hierarchical.window_phase .- joint.window_phase, RoundNearest)) < 1.0e-6
 end
@@ -301,8 +302,8 @@ end
     @test vec(aligned.snr) ≈ sqrt(nspw) .* vec(mean(aligned.window_snr; dims = SpectralWindow)) rtol = 1.0e-3
 end
 
-@testset "fringe search: no readout keeps the joint detection alone" begin
-    det = only(fit(FringeSearch(), _readout_ps(; misalign = false, noise = 0.5)))
+@testset "fringe search: a scan of one spectral window keeps the joint detection alone" begin
+    det = only(fit(FringeSearch(), _readout_ps(; misalign = false, noise = 0.5, nspw = 1)))
     @test keys(det) == (:delay, :rate, :phase, :amp, :snr, :pfa, :valid)
     @test isnothing(metadata(det).windows)
 end
@@ -312,7 +313,7 @@ end
     group = only(values(groupby(ps, XRadio.ByScan())))
     geom = Gustavo.Calibration.DataGeometry(group)
     gc = Gustavo.Fring.GroupCells(group, geom)
-    search = FringeSearch(; readout = PerSpectralWindow())
+    search = FringeSearch()
     res = scan_search(gc, geom, search)
     cell = (AntennaPair(At(("A1", "A2"))), FeedPair(At((1, 1))))
     # Station terms predicting the blind peak for that cell.
@@ -327,7 +328,6 @@ end
     end
     @test maximum(abs, rem2pi.(s[:window_phase][cell...] .- res[:window_phase][cell...], RoundNearest)) < 1.0e-6
     @test s[:snr][cell...] ≈ res[:snr][cell...] rtol = 1.0e-6
-    @test keys(scan_steer(gc, geom, FringeSearch(), (; delay, rate))) == (:delay, :rate, :phase, :amp, :snr, :pfa, :valid)
     # A feed without a prediction leaves every cell it is in unmeasured.
     delay[AntennaName(At("A4")), Feed(2)] = NaN
     unpredicted = scan_steer(gc, geom, search, (; delay, rate))
@@ -360,7 +360,7 @@ _detected_fraction(dets) = mean(d -> mean(<=(1.0e-4), parent(d.pfa)), dets)
 
 @testset "fringe closure: windows too weak alone enter at the multiband peak" begin
     ps, truth = _weak_ps(; noise = 12.0)
-    readout = fit(FringeSearch(; readout = PerSpectralWindow()), ps)
+    readout = fit(FringeSearch(), ps)
     windows = _window_dets(ps)
     @test _detected_fraction(windows) < 0.1
     @test _detected_fraction(readout) > 0.95
@@ -372,4 +372,15 @@ _detected_fraction(dets) = mean(d -> mean(<=(1.0e-4), parent(d.pfa)), dets)
         fit(closure, windows)
     end
     @test !isempty(alone.info.flagged_ant)
+end
+
+@testset "fringe closure: a model unsplit in frequency reads the joint peak" begin
+    ps, _ = _weak_ps(; noise = 1.0)
+    dets = fit(FringeSearch(), ps)
+    @test all(d -> haskey(d, :window_delay), dets)
+    joint_only = map(dets) do d
+        DimensionalData.rebuild(d[(:delay, :rate, :phase, :amp, :snr, :pfa, :valid)]; metadata = merge(metadata(d), (; windows = nothing)))
+    end
+    closure = FringeClosure(; model = default_fringe_model(), gauge = PinAntenna(1))
+    @test fit(closure, dets).components == fit(closure, joint_only).components
 end

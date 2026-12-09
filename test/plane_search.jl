@@ -27,20 +27,8 @@ end
 _group_cells(ps, geom) = Gustavo.Fring.GroupCells(ps, geom)
 _group_cells(gc::Gustavo.Fring.GroupCells, geom) = gc
 
-function _scan_keywords(gc, geom, search, executor, t0)
-    FR = Gustavo.Fring
-    return (; windows = FR._readout_windows(search.readout, gc, geom), executor, t0)
-end
+scan_search(group, geom, search = Gustavo.Fring.FringeSearch(); executor = SerialScheduler()) =
+    Gustavo.Fring.search_scan(_group_cells(group, geom), geom, search; executor)
 
-function scan_search(group, geom, search = Gustavo.Fring.FringeSearch(); executor = SerialScheduler(), t0 = geom.t0)
-    gc = _group_cells(group, geom)
-    return Gustavo.Fring.search_scan(
-        gc, geom, search; _scan_keywords(gc, geom, search, executor, t0)...,
-        family_cells = Gustavo.Fring._family_cells(gc, search),
-    )
-end
-
-function scan_steer(group, geom, search, predicted; executor = SerialScheduler(), t0 = geom.t0)
-    gc = _group_cells(group, geom)
-    return Gustavo.Fring.steer_scan(gc, geom, search, predicted; _scan_keywords(gc, geom, search, executor, t0)...)
-end
+scan_steer(group, geom, search, predicted; executor = SerialScheduler()) =
+    Gustavo.Fring.steer_scan(_group_cells(group, geom), geom, search, predicted; executor)

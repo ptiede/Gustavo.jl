@@ -48,7 +48,7 @@ those cases instead.
 struct HierarchicalMBD <: AbstractSearchAlgorithm end
 
 """
-    FringeSearch(; delay_window, rate_window, oversample, algorithm, steer_cells, readout)
+    FringeSearch(; delay_window, rate_window, oversample, algorithm, steer_cells)
 
 Options for a fringe search: `fit(FringeSearch(...), ps)` searches every scan
 of `ps`, and [`fringe_search_map`](@ref) maps one baseline's search.
@@ -83,12 +83,10 @@ recorded `pfa`.
 - `steer_cells`   : the trial count of a steered measurement's `pfa`, the cells
   covering the uncertainty of the predicted fringe location (see
   `fit(::FringeSearch, ps; at)`). Default 9.
-- `readout`       : how [`search_scan`](@ref) reads each cell out at its peak.
-  `GlobalFrequency()` (default) reads the joint peak alone. `PerSpectralWindow()`
-  also measures each spectral window at the joint peak: the window's delay,
-  refined within the window from the joint delay, and its phase, amplitude and
-  SNR, the phase referred to the window's mean frequency. The joint search is
-  unchanged, so every window shares its rate and `pfa`.
+
+Every search of a scan with two or more spectral windows also measures each
+window at the joint peak (see [`search_scan`](@ref)); `FringeClosure`
+reads those values only for a model split by spectral window.
 """
 Base.@kwdef struct FringeSearch
     delay_window::Tuple{Float64, Float64} = (-1.0e-6, 1.0e-6)
@@ -96,7 +94,6 @@ Base.@kwdef struct FringeSearch
     oversample::Union{Symbol, Int} = :auto
     algorithm::Union{Symbol, AbstractSearchAlgorithm} = :auto
     steer_cells::Float64 = 9.0
-    readout::AbstractFrequencySegmentation = GlobalFrequency()
 end
 
 """

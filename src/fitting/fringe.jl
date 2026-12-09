@@ -15,16 +15,16 @@ time), `geom` (its [`DataGeometry`](@ref)), `search`, `ncells` (the trial count
 of the recorded `pfa`, over the scan's whole family of searches),
 `search_cells` (the trial count of one cell's own search), `freq_mean`, and `freq_rms` and `time_rms` (the RMS
 spreads of its channels and times, which set the uncertainty of a delay and a
-rate), and `windows`: `nothing`, or with `search.readout = PerSpectralWindow()`
-the stack's per-window layers (see [`Fring.search_scan`](@ref)) and, per
-window in `SpectralWindow` order, its `name`, `channels` (positions in
+rate), and `windows`: `nothing` for a scan of one spectral window, else, per
+window of the stack's per-window layers (see [`Fring.search_scan`](@ref)) in
+`SpectralWindow` order, its `name`, `channels` (positions in
 `geom.channel_freqs`), mean frequency `f0` and `freq_rms`.
 
 With `at`, a [`CalibrationSolution`](@ref) holding delay and rate terms, every
 cell is instead measured at the delay and rate `at` predicts for it
 (`τ_{a,fa} − τ_{b,fb}`), so a fringe too weak for the blind search is still
 measured, without a blind search. Its `pfa` is over `search.steer_cells`
-trials, and a per-window readout is taken at the predicted point. A cell is
+trials, and the windows are read out at the predicted point. A cell is
 not `valid` where `at` holds no constrained value for either station's feed in
 the scan.
 """
@@ -47,28 +47,20 @@ StatsAPI.fit(search::Fring.FringeSearch, ms::XRadio.MeasurementSet; kwargs...) =
 function _search_one_scan(search::Fring.FringeSearch, group::XRadio.ProcessingSet, at, executor)
     geom = DataGeometry(group)
     gc = Fring.GroupCells(group, geom)
-    epoch = sum(gc.times) / length(gc.times)
     scan = only(geom.scan_names)
-    ncells = Fring._family_cells(gc, search)
-    windows = Fring._readout_windows(search.readout, gc, geom)
+    res = if isnothing(at)
+        Fring.search_scan(gc, geom, search; executor)
+    else
+        Fring.steer_scan(gc, geom, search, _predicted_terms(at, scan, geom.antennas, geom.nfeed); executor)
+    end
+    search_cells = isnothing(at) ? Fring._search_cells(gc.freqs, gc.times, search) : search.steer_cells
     meta = (;
-        scan, epoch, geom, search, ncells,
-        search_cells = Fring._search_cells(gc.freqs, gc.times, search),
+        scan, geom, search, search_cells, metadata(res)...,
         freq_mean = sum(gc.freqs) / length(gc.freqs),
         freq_rms = Fring._rms_spread(gc.freqs), time_rms = Fring._rms_spread(gc.times),
-        windows = _window_meta(windows),
     )
-    if isnothing(at)
-        res = Fring.search_scan(gc, geom, search; windows, executor, t0 = epoch, family_cells = ncells)
-        return DimensionalData.rebuild(res; metadata = meta)
-    end
-    predicted = _predicted_terms(at, scan, geom.antennas, geom.nfeed)
-    res = Fring.steer_scan(gc, geom, search, predicted; windows, executor, t0 = epoch)
-    return DimensionalData.rebuild(res; metadata = merge(meta, (; ncells = search.steer_cells, search_cells = search.steer_cells)))
+    return DimensionalData.rebuild(res; metadata = meta)
 end
-
-_window_meta(::Nothing) = nothing
-_window_meta(windows) = [(; w.name, w.channels, w.f0, w.freq_rms) for w in windows]
 
 # The station delay and rate `sol` predicts in scan `name`, over
 # `AntennaName(antennas) × Feed(1:nfeed)`: `NaN` for a station or feed the
@@ -132,11 +124,13 @@ sol = fit(FringeClosure(; model = default_fringe_model(; rel_time = GlobalTime()
 The models it fits: a `Delay`, `Rate` or `ConstantTerm` (a phase), under any
 feed scope, with a time segmentation no finer than a scan, and with no prior or
 a `RandomWalkPrior`, `OUPrior` or `CARMAPrior` along `Ti` with numbers for
-hyperparameters. A component split in frequency (`PerSpectralWindow`,
-`FreqGroups`) takes each detection in the segment its searched channels fall
-in, so its segments must be searched apart, and a detection spanning several
-of its segments is an error. Such a
-prior ties the component's values across its time segments, and so couples the
+hyperparameters. When a delay or phase is split in frequency
+(`PerSpectralWindow`, `FreqGroups`), the delays and phases enter per spectral
+window, from the windows each search reads out at its peak, and the rates
+from the joint peak; otherwise every value comes from the joint peak. Each
+value lands in the segment its channels fall in, and channels spanning
+several segments of one component are an error. A prior along `Ti`
+ties the component's values across its time segments, and so couples the
 scans: a segment no accepted detection constrains takes the prior's
 interpolation of its neighbors rather than being flagged. A drifting
 inter-feed delay is a flat level beside a mean-zero drift:
@@ -239,12 +233,13 @@ function StatsAPI.fit(c::FringeClosure, dets::AbstractVector; exec::ExecutionCon
             ArgumentError(
                 "FringeClosure: the constant phase $(join(plan.path, '.')) takes one value across " *
                     "the band, where each baseline's source phase absorbs it. Split it in frequency " *
-                    "(e.g. `Frequency = PerSpectralWindow()`) and search each segment on its own.",
+                    "(e.g. `Frequency = PerSpectralWindow()`).",
             ),
         )
     end
     has_rate = any(k -> last(k) === :rate, stageB)
-    scans = map(d -> _closure_scan(d, geom, has_rate), dets)
+    by_window = any(((plan, kind),) -> kind !== :rate && plan.shape.Frequency > 1, stageB)
+    scans = map(d -> _closure_scan(d, geom, has_rate, by_window), dets)
     scan_of(k) = geom.scan_of_time[Fring._scan_ti(scans[k])]
     # The detections of one scan, from searches of different frequency
     # segments, share its source phase and any band-wide component.
@@ -395,9 +390,9 @@ _vetted_model(c::FringeClosure, geom::DataGeometry) = _vet_model(
 # geometry's time index of the scan's first epoch, with the lever arms that set
 # the delay and rate uncertainties, the searched channels as positions in the
 # closure geometry, the frequency and epoch the phases are referenced to, and
-# the trial count of one cell's search; likewise each read-out window's
-# channels.
-function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
+# the trial count of one cell's search; with `by_window`, likewise each
+# read-out window's channels, so the delays and phases enter per window.
+function _closure_scan(d, geom::DataGeometry, has_rate::Bool, by_window::Bool)
     meta = metadata(d)
     (has_rate && length(meta.geom.times) < 2) && throw(
         ArgumentError(
@@ -409,7 +404,7 @@ function _closure_scan(d, geom::DataGeometry, has_rate::Bool)
     ti = Calibration._time_index(geom, first(meta.geom.times))
     position = Dict(f => c for (c, f) in pairs(geom.channel_freqs))
     channels = [position[f] for f in meta.geom.channel_freqs]
-    windows = get(meta, :windows, nothing)
+    windows = by_window ? get(meta, :windows, nothing) : nothing
     windows = isnothing(windows) ? nothing : [(; w..., channels = channels[w.channels]) for w in windows]
     return Fring._with_ti(
         d, ti; meta.freq_mean, meta.freq_rms, meta.time_rms, meta.search.delay_window, meta.search.rate_window,
