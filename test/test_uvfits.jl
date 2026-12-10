@@ -79,7 +79,7 @@ end
         t0 = minimum(base.times)
         # Scan 1's second time lies 5 s past its window, inside its 8 s INTTIM.
         edge = first(uvfits_fixture(; scans = [(t0 - 5, t0 + 5), (t0 + 95, t0 + 115)]))
-        near = @test_nowarn load_uvfits(edge)
+        near = @test_logs (:warn, r"BUNIT") load_uvfits(edge)
         @test collect(keys(near)) == collect(keys(ps))
         for (m, n) in zip(ps, near)
             @test collect(m[:scan_name]) == collect(n[:scan_name])
@@ -92,14 +92,14 @@ end
         # Only the first time of scan 1 lies in the table, with 1 s integrations;
         # its second time is 10 s on, and scan 2 starts 90 s after that.
         short = first(uvfits_fixture(; scans = [(t0 - 5, t0 + 5)], inttim = fill(1.0, length(base.times))))
-        cut = @test_logs (:warn, r"8 of 11 records .* 2 continue an NX scan .* other 6 form 1 further scans") load_uvfits(short; gap = 30)
+        cut = @test_logs (:warn, r"BUNIT") (:warn, r"8 of 11 records .* 2 continue an NX scan .* other 6 form 1 further scans") load_uvfits(short; gap = 30)
         @test collect(keys(cut)) == collect(keys(ps))
         for (m, n) in zip(ps, cut)
             @test isequal(parent(m[:visibility]), parent(n[:visibility]))
             @test collect(m[:scan_name]) == collect(n[:scan_name])
         end
         # With `gap` under 10 s, each later time is a scan of its own.
-        fine = @test_logs (:warn, r"0 continue an NX scan .* other 8 form 3 further scans") load_uvfits(short; gap = 5)
+        fine = @test_logs (:warn, r"BUNIT") (:warn, r"0 continue an NX scan .* other 8 form 3 further scans") load_uvfits(short; gap = 5)
         @test length(fine) == 4
         @test sort([only(unique(collect(ms[:scan_name]))) for ms in fine]) == ["1", "2", "3", "4"]
     end
@@ -216,6 +216,14 @@ end
         @test units(@test_logs (:warn,) match_mode = :any load_uvfits(nounit)) == "uncalib"
     end
 
+    @testset "BSCALE and BZERO" begin
+        scaled = load_uvfits(first(uvfits_fixture(; scaling = (2.0, 0.5))))
+        @test keys(scaled) == keys(ps)
+        for k in keys(ps), layer in (:visibility, :weight, :flag)
+            @test isequal(parent(scaled[k][layer]), parent(ps[k][layer]))
+        end
+    end
+
     @testset "what GUSTAVO_VISIBILITY_SCHEMA describes" begin
         ms = ps[1]
         fm = DimensionalData.metadata(lookup(ms[:visibility], XRadio.Frequency))
@@ -254,7 +262,7 @@ end
     @testset "a file the reader cannot place" begin
         image = joinpath(mktempdir(), "image.fits")
         write(image, HDU[HDU(FITSFiles.Primary, zeros(Float32, 4, 4))])
-        @test_throws "is not random-group data read from disk" load_uvfits(image)
+        @test_throws "is not random-group data" load_uvfits(image)
 
         repeated = copy(args.baselines)
         repeated[2] = repeated[1]
@@ -269,7 +277,7 @@ end
         @test_throws "RDATE \"2024/04/08\" is not a FITS date" ext._rdate_jd_or_zero("2024/04/08")
     end
 
-    @testset "a data unit with scaling and axes in any order" begin
+    @testset "a data unit with axes in any order" begin
         ext = Base.get_extension(Gustavo, :GustavoFITSFilesExt)
         # Two records of UU, DATE, DATE, then a data array of STOKES (2),
         # COMPLEX (3), IF (2) and FREQ (2), an order other than AIPS's.
@@ -277,25 +285,23 @@ end
         ctype = ("STOKES", "COMPLEX", "IF", "FREQ")
         for T in (Float32, Float64)
             params = T[0.5 2.0; 0.125 0.375; 0.25 0.75]
-            data = reshape(T.(1:(2 * prod(len))), len..., 2)
+            data = reshape(T.(1:(2 * prod(len))), 2, len...)
             cards = [
-                FITSFiles.Card("BITPIX", T === Float32 ? -32 : -64), FITSFiles.Card("NAXIS", 5),
-                FITSFiles.Card("NAXIS1", 0), [FITSFiles.Card("NAXIS$(d + 1)", len[d]) for d in 1:4]...,
                 [FITSFiles.Card("CTYPE$(d + 1)", ctype[d]) for d in 1:4]...,
-                FITSFiles.Card("PCOUNT", 3), FITSFiles.Card("GCOUNT", 2),
-                FITSFiles.Card("PTYPE1", "UU---SIN"), FITSFiles.Card("PSCAL1", 2.0),
-                FITSFiles.Card("PTYPE2", "DATE"), FITSFiles.Card("PZERO2", 2.4600005f6), FITSFiles.Card("PTYPE3", "DATE"),
-                FITSFiles.Card("BSCALE", 0.5), FITSFiles.Card("BZERO", 1.0),
+                FITSFiles.Card("PSCAL1", 2.0), FITSFiles.Card("PZERO2", 2.4600005f6),
             ]
-            path = joinpath(mktempdir(), "groups.dat")
-            write(path, hton.(vec(vcat(params, reshape(data, :, 2)))))
-            groups = open(io -> ext.RandomGroups(cards, io, 0), path)
-            @test groups.dims == (3, 2, 2, 2)
+            columns = (; var"UU---SIN" = params[1, :], DATE = permutedims(params[2:3, :]), data)
+            path = joinpath(mktempdir(), "groups.uvfits")
+            write(path, HDU[HDU(FITSFiles.Random, columns, cards)])
+            hdu = FITSFiles.fits(path; access = :mapped, scale = false)[1]
+            cards = hdu.cards
+            cube = ext._visibility_cube(cards, hdu.data.data)
+            @test size(cube) == (2, 3, 2, 2, 2)
             @test all(
-                ext._sample(groups, r, part, p, c, i) === T(1.0 + 0.5 * data[p, part, i, c, r])
+                cube[r, part, p, c, i] === data[r, p, part, i, c]
                     for r in 1:2, part in 1:3, p in 1:2, c in 1:2, i in 1:2
             )
-            pars = ext._parameters(groups, cards)
+            pars = ext._parameters(hdu.data, cards)
             @test pars[Symbol("UU---SIN")] == 2.0 .* params[1, :]
             # A Julian-day PZERO keeps the time of day it is added to.
             @test pars.DATE == [2460000.5 .+ params[2, :] params[3, :]]
