@@ -117,6 +117,31 @@ end
         @test _division_error(calibrate!(onewin, fresh()), ms, onewin, own) < 1.0e-6
     end
 
+    @testset "gains(sol, ms) are the gains calibrate divides by" begin
+        # The fit's scans and channels, the second scan at times the fit does not hold.
+        resampled, _ = _build_fringe_ps(; nscans = 2, nspw = 2, ntime = 5, scan_gap = 1000.0)
+        shifted = read(last(collect(values(resampled))))
+        @test !issubset(XRadio.times(shifted), sol.geom.times)
+        for m in (ms, shifted)
+            g = CALc.gains(sol, m)
+            @test lookup(g, Frequency) ≈ lookup(m, Frequency)
+            @test lookup(g, Ti) ≈ XRadio.times(m)
+            @test lookup(g, AntennaName) == sol.geom.antennas
+            out = calibrate(sol, m; flag_bad = false, apply_flags = false)
+            names, feeds = collect(XRadio.baselines(m)), Gustavo.feed_pairs(m)
+            worst = 0.0
+            for p in axes(feeds, 1), bi in axes(feeds, 2), c in axes(g, 1), t in axes(g, 2)
+                (a, b), (fa, fb) = names[bi], feeds[p, bi]
+                gain(s, f) = g[Frequency(c), Ti(t), AntennaName(At(s)), Feed(f)]
+                cell = (Polarization(p), BaselineID(bi), Frequency(c), Ti(t))
+                v = m[:visibility][cell...] / (gain(a, fa) * conj(gain(b, fb)))
+                worst = max(worst, abs(out[:visibility][cell...] - v) / abs(v))
+            end
+            @test worst < 1.0e-6
+        end
+        @test_throws "is not in the geometry" CALc.GeometryWindow(sol.geom, shifted)
+    end
+
     @testset "calibrate! matches antennas by name" begin
         @test_throws "must name its antennas" CALc.CalibrationSolution(_with_antennas(geom, String[]), sol.components)
         strangers = _hand_solution(_with_antennas(geom, ["X1", "X2", "X3", "X4"]))

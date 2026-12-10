@@ -139,6 +139,20 @@ function calibrate!(
     )
 end
 
+"""
+    gains(sol::CalibrationSolution, ms::MeasurementSet) -> DimArray
+
+The gains [`calibrate!`](@ref)`(sol, ms)` divides out of `ms`, over
+`(Frequency, Ti, AntennaName, Feed)`: `ms`'s channels and times, in its own
+order, placed in `sol`'s segments as `calibrate!` places them, so `ms` need
+not be the data `sol` was fit on. The `AntennaName` axis holds `sol`'s
+stations, not `ms`'s: a baseline `(a, b)` on feeds `(fa, fb)` is divided by
+`g[a, fa] · conj(g[b, fb])`, and a station `sol` lacks has no gain.
+"""
+Calibration.gains(sol::CalibrationSolution, ms::XRadio.MeasurementSet) = gains(
+    sol, GeometryWindow(DataGeometry(_one_member(ms)), ms); time_span = _time_span(ms),
+)
+
 # `app`'s gains divided out of `ms`, then the baselines of `flagged` flagged.
 function _apply_solution!(
         ms::XRadio.MeasurementSet, app::Calibration._AppliedSolution, geom::DataGeometry, flagged;

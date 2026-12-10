@@ -205,7 +205,8 @@ a labeled `DimArray` (`c.params`), and the fit's diagnostics (`sol.info`).
 Any selection is itself a solution that applies, plots and differences like
 the whole: `sol[:phase]`, `sol[:phase, :mbd]` or `filter(pred, sol)`.
 [`gains`](@ref Gustavo.Calibration.gains) evaluates a selection's complex
-station gains as a labeled `DimArray`. Fits compose through the data: apply
+station gains as a labeled `DimArray`, and `gains(sol, ms)` the gains
+`calibrate!` divides out of `ms`. Fits compose through the data: apply
 one solution with [`calibrate!`](@ref) and fit the next model on the result. [`save_solution`](@ref Gustavo.Calibration.save_solution) /
 [`load_solution`](@ref Gustavo.Calibration.load_solution) round-trip it through
 a Zarr store, as they do a collection of solutions such as the per-scan fits
