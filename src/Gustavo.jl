@@ -104,4 +104,20 @@ export save_solution, load_solution
 public AbstractSolver, solve, SolveContext, solver_model, solver_gauge, each_group
 public supports_antenna_heterogeneity, can_fit, validate_model, resolve_gauge
 public place_tsys
+
+function __init__()
+    Base.Experimental.register_error_hint(MethodError) do io, exc, _, _
+        f = exc.f
+        package, ext = if f in (load_uvfits, write_uvfits)
+            "FITSFiles", :GustavoFITSFilesExt
+        elseif f in (plot_gain_phases, Fring.plot_fringe_search, Fring.plot_coherence)
+            "Makie (or a backend such as CairoMakie)", :GustavoMakieExt
+        else
+            return
+        end
+        isnothing(Base.get_extension(Gustavo, ext)) &&
+            print(io, "\n$(nameof(f)) is defined by an extension: load $package first.")
+    end
+    return
+end
 end

@@ -369,3 +369,22 @@ end
         @test Base.get_extension(Gustavo, name) !== nothing
     end
 end
+
+@testset "a missing extension is named in the error" begin
+    loaded = sprint(showerror, MethodError(load_uvfits, (1,)))
+    @test !occursin("defined by an extension", loaded)
+    code = """
+    using Gustavo
+    for call in (() -> load_uvfits("x.uvfits"), () -> plot_gain_phases(1), () -> Gustavo.Fring.plot_coherence(1))
+        try
+            call()
+        catch e
+            println(sprint(showerror, e))
+        end
+    end
+    """
+    out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`, String)
+    @test occursin("load_uvfits is defined by an extension: load FITSFiles first.", out)
+    @test occursin("plot_gain_phases is defined by an extension: load Makie (or a backend such as CairoMakie) first.", out)
+    @test occursin("plot_coherence is defined by an extension: load Makie", out)
+end
