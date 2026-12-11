@@ -460,7 +460,7 @@ function Gustavo.write_uvfits(path, ps::XRadio.ProcessingSet; overwrite::Bool = 
     instrume = string(get(get(meta, :processor_info, Dict{Symbol, Any}()), :sub_type, ""))
 
     primary_cards = Card[
-        _card("NAXIS", 7), _card("EXTEND", true), _card("BSCALE", 1.0), _card("BZERO", 0.0),
+        _card("EXTEND", true), _card("BSCALE", 1.0), _card("BZERO", 0.0),
         _card("OBJECT", only(srcs)), _card("TELESCOP", telescope), _card("INSTRUME", instrume),
         _card("DATE-OBS", rdate),
     ]
@@ -536,6 +536,7 @@ function Gustavo.write_uvfits(path, ps::XRadio.ProcessingSet; overwrite::Bool = 
             var"END VIS" = nx.stop,
         ), Card[_card("EXTNAME", "AIPS NX"), _card("EXTVER", Int32(1))]
     )
-    write(path, HDU[primary, an, fq, nx_hdu])
+    # AIPS spells BUNIT `JY` (Memo 117), which FITSFiles' standard unit check rejects.
+    write(path, HDU[primary, an, fq, nx_hdu]; check = false)
     return path
 end

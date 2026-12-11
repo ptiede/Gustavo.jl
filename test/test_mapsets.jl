@@ -64,11 +64,7 @@
             @test back isa OrderedDict
             @test collect(keys(back)) == collect(keys(sols))
             for (k, sol) in pairs(sols)
-                @test back[k].components == sol.components
-                @test all(f -> getfield(back[k].geom, f) == getfield(sol.geom, f), fieldnames(typeof(sol.geom)))
-                @test back[k].name == sol.name
-                @test back[k].info.flagged_scan == sol.info.flagged_scan
-                @test back[k].spec == sol.spec
+                @test back[k] == sol
             end
             @test_throws "exists" save_solution(path, sols)
         finally
@@ -80,16 +76,16 @@
     end
 
     @testset "concurrent units: same results, progress per unit" begin
-        calls = Tuple{Symbol, Int, Int}[]
+        calls = Tuple{Int, Int}[]
         exec = ExecutionConfig(;
             outer_executor = GreedyScheduler(; ntasks = 2),
-            progress = (stage, done, total) -> push!(calls, (stage, done, total)),
+            progress = (done, total) -> push!(calls, (done, total)),
         )
         f(g) = sum(ms -> sum(parent(ms[:weight])), values(g))
         @test mapsets(f, by_scan; exec) == mapsets(f, by_scan)
-        @test first(calls) == (:mapsets, 0, 3)
-        @test all(c -> c[1] === :mapsets && c[3] == 3, calls)
-        @test sort(getindex.(calls, 2)) == 0:3
+        @test first(calls) == (0, 3)
+        @test all(c -> c[2] == 3, calls)
+        @test sort(first.(calls)) == 0:3
     end
 
     @testset "an error in the body propagates" begin

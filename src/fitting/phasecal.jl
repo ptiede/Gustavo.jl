@@ -51,9 +51,8 @@ Base.@kwdef struct PhaseCal{T <: Union{PerScan, PerIntegration}, D <: Union{Glob
     end
 end
 PhaseCal(time, delay_time) = PhaseCal{typeof(time), typeof(delay_time)}(time, delay_time)
-solution_name(::PhaseCal) = :phasecal
 
-model_components(s::PhaseCal, spec) = GainModel(;
+solver_model(s::PhaseCal, spec) = GainModel(;
     phase = (;
         phasecal = GainComponent(ConstantTerm(); Ti = s.time, Frequency = PerSpectralWindow(), Feed = PerFeed()),
         phasecal_delay = GainComponent(Delay(); Ti = s.delay_time, Frequency = PerSpectralWindow(), Feed = PerFeed()),
@@ -214,7 +213,16 @@ function _peak_delay(power, center, period, n)
     grid = center - period / 2 .+ (0:(n - 1)) .* step
     y = power.(grid)
     j = argmax(y)
-    return grid[j] + Fring._quad_offset(power(grid[j] - step), y[j], power(grid[j] + step)) * step
+    return grid[j] + _quad_offset(power(grid[j] - step), y[j], power(grid[j] + step)) * step
+end
+
+# 3-point quadratic vertex offset (in steps) given neighbor values `ym, y0, yp`
+# straddling the peak `y0`; 0 where the curvature is not concave.
+function _quad_offset(ym::Real, y0::Real, yp::Real)
+    denom = ym - 2y0 + yp
+    denom < 0 || return zero(denom)
+    δ = (ym - yp) / (2 * denom)
+    return clamp(δ, -one(δ) / 2, one(δ) / 2)
 end
 
 # The weighted least-squares sums `(num, den)` of a line through the residual

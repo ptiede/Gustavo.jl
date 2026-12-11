@@ -1,4 +1,5 @@
 using Test
+@isdefined(search_plane) || include("plane_search.jl")
 
 # `FLAG` and `WEIGHT` answer different questions — "must this datum be used?"
 # and "how good is it?" — so a positive weight must not smuggle a flagged sample
@@ -25,21 +26,14 @@ using Test
         fl = falses(size(V))
         fl[1:16, :] .= true
 
-        honored = FP.baseline_fringe_search(
-            FP.fringe_plane(Vc, W, freqs, times; flags = fl), freqs[1], times[1],
-        )
-        ignored = FP.baseline_fringe_search(
-            FP.fringe_plane(Vc, W, freqs, times), freqs[1], times[1],
-        )
+        honored = search_plane(Vc, W, freqs, times, freqs[1], times[1]; flags = fl)
+        ignored = search_plane(Vc, W, freqs, times, freqs[1], times[1])
         @test isapprox(honored.delay, delay; atol = 2.0e-11)
         # Reading the corrupted half lands somewhere else entirely.
         @test !isapprox(ignored.delay, delay; atol = 1.0e-9)
 
         # Deleting the flagged half outright gives the same answer as flagging it.
-        deleted = FP.baseline_fringe_search(
-            FP.fringe_plane(Vc[17:32, :], W[17:32, :], freqs[17:32], times),
-            freqs[1], times[1],
-        )
+        deleted = search_plane(Vc[17:32, :], W[17:32, :], freqs[17:32], times, freqs[1], times[1])
         @test isapprox(honored.delay, deleted.delay; atol = 2.0e-11)
     end
 end

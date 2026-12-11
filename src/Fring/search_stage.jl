@@ -254,9 +254,9 @@ function scan_antenna_terms(model, layout, θ, ti::Integer, antennas)
 end
 
 """
-    steer_scan(group, geom, params::FringeSearch, predicted; executor = SerialScheduler(), t0 = geom.t0) -> DimStack
+    steer_scan(gc::GroupCells, geom, params::FringeSearch, predicted; executor) -> DimStack
 
-Measure every cross cell of a scan group at the delay and rate a station
+Measure every cross cell of a scan group (`gc`, see [`search_scan`](@ref)) at the delay and rate a station
 solution predicts for it (`τ_{a,fa} − τ_{b,fb}`, and the same difference in
 rate) rather than at a blind search peak. `predicted = (; delay, rate)` holds
 `DimArray`s over `AntennaName × Feed`, as [`scan_antenna_terms`](@ref) returns
@@ -267,36 +267,30 @@ collapses from the search plane's ~1e4 cells to the `params.steer_cells`
 covering the prediction's uncertainty, so the SNR needed to clear a given
 false-alarm probability drops by roughly 1.5σ.
 
-The result is laid out as [`search_scan`](@ref)'s, per-window readout
-included, and its SNR is the search's `|D|/√Σw`, so steered and blind
-detections are comparable. A cell is not `valid` where it holds no usable
+The result is laid out as [`search_scan`](@ref)'s, per-window layers and
+metadata included (`ncells` is `params.steer_cells`), and its SNR is the
+search's `|D|/√Σw`, so steered and blind detections are comparable. A cell is not `valid` where it holds no usable
 data or either station's feed has no prediction.
 """
-steer_scan(group::XRadio.ProcessingSet, geom::DataGeometry, params::FringeSearch, predicted; kw...) =
-    steer_scan(_GroupCells(group, geom), geom, params, predicted; kw...)
-
 function steer_scan(
-        gc::_GroupCells, geom::DataGeometry, params::FringeSearch, predicted;
-        executor = SerialScheduler(), t0::Real = geom.t0,
+        gc::GroupCells, geom::DataGeometry, params::FringeSearch, predicted; executor,
     )
     station(x, a, f) = x[AntennaName(At(a)), Feed(At(f))]
-    return _measure_cells(gc, geom, params, Float64(t0), executor) do X, Wm, _, j, q
+    return _measure_cells(gc, geom, params.steer_cells, executor, _ -> nothing) do _, lik, j, q
         a, b = gc.antenna_pairs[j]
         fa, fb = gc.feeds[q]
         delay = station(predicted.delay, a, fa) - station(predicted.delay, b, fb)
         rate = station(predicted.rate, a, fa) - station(predicted.rate, b, fb)
-        _steered_detection(X, Wm, gc, geom.f0, Float64(t0), delay, rate, params.steer_cells)
+        _steered_detection(lik, delay, rate, params.steer_cells)
     end
 end
 
-# The matched filter of the weighted plane `(X, Wm)` at `(delay, rate)` as a
-# `Detection` whose `pfa` is over `cells` trials.
-function _steered_detection(X, Wm, gc::_GroupCells, f0, t0, delay, rate, cells)
-    T = real(eltype(X))
-    Wsum = sum(Wm)
-    (Wsum > 0 && isfinite(delay) && isfinite(rate)) || return _invalid_detection(T)
-    D = _exact_matched_filter(X, gc.freqs, gc.times, f0, t0, delay, rate)
-    return _detection(D, T(delay), T(rate), Wsum, cells)
+# `lik`'s matched filter at `(delay, rate)` as a `Detection` whose `pfa` is over
+# `cells` trials.
+function _steered_detection(lik::FringeLikelihood, delay, rate, cells)
+    T = typeof(lik.Wsum)
+    (lik.Wsum > 0 && isfinite(delay) && isfinite(rate)) || return _invalid_detection(T)
+    return _detection(_matched_filter(lik, delay, rate), T(delay), T(rate), lik.Wsum, cells)
 end
 
 # The flag block for the solution `info` (plain parallel vectors): the

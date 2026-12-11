@@ -1,6 +1,10 @@
 """
-FRING
-Only the best chicken in the world. We sell nothing else and live on pure vibes
+    Gustavo
+
+VLBI fringe fitting and station-gain calibration. Data are MSv4: an XRadio.jl
+`ProcessingSet` of `MeasurementSet`s, each holding one spectral window. Gustavo
+fits calibration models to them with [`fit`](@ref) and applies the solutions with
+[`calibrate!`](@ref) or [`calibrate`](@ref).
 """
 module Gustavo
 
@@ -46,11 +50,14 @@ include("data/autocorrelations.jl")
 
 include("Calibration.jl")
 using .Calibration
-# Solvers add methods to `model_components`.
-import .Calibration: model_components
+using .Calibration: DataGeometry, GeometryWindow, ParameterLayout, plan_parameters,
+    resolve_gauge, check_gauge_components
+# Solvers add methods to `solver_model`.
+import .Calibration: solver_model
 
 include("Fring.jl")
 using .Fring
+using .Fring: can_fit, validate_model
 
 include("fitting.jl")
 
@@ -58,34 +65,32 @@ export Calibration, Fring
 # Axis names for every array Gustavo stores or returns, so scripts can index
 # and slice them without reaching into XRadio or `DimensionalData`.
 # `Ti` is DimensionalData's own dim, re-exported here for the same reason.
-export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, Scan, AntennaPair, FeedPair, SpectralWindow
+export Polarization, Frequency, AntennaName, BaselineID, Ti, UVW, Feed, FeedNode, Scan, AntennaPair, FeedPair, SpectralWindow
 # UVFITS entry: the reader and writer of a `ProcessingSet`.
 export load_uvfits, write_uvfits
 export GUSTAVO_VISIBILITY_SCHEMA, feed_pairs
 export DynamicScheduler, StaticScheduler, GreedyScheduler, SerialScheduler
-export AbstractGauge, PinAntenna, ZeroSumPhase, ByComponent, resolve_gauge
+export AbstractGauge, PinAntenna, ZeroSumPhase, ByComponent
 export calibrate, calibrate!
 export FringeSearch, FringeClosure, Stationization, OutlierMixture, default_fringe_model, Bandpass,
     Adhoc, default_adhoc_model, JointSmoother, PhaseCal
+export LeastSquares, SoftL1, FullGrid, HierarchicalMBD
 # The gain-model vocabulary: everything a `model =` argument is written
 # in — components, terms, segmentations, feed tyings — under a bare
 # `using Gustavo`.
 export GainComponent, GainModel, with_antenna
 export AbstractPrior, IIDPrior, RandomWalkPrior, OUPrior, CARMAPrior, RealRoot, ComplexRoots
 export antenna_components, component_label
-export AbstractGainTerm, ConstantTerm, Delay, Dispersion, Rate, Polynomial,
-    PolynomialFreq, PolynomialTime
+export AbstractGainTerm, ConstantTerm, Delay, Dispersion, Rate, Polynomial
 export AbstractFeedTying, PerFeed, SharedFeeds, SingleFeed, ExceptFeed
 export AbstractTimeSegmentation, GlobalTime, PerScan, PerIntegration, TimeBlocks,
     InstrumentScans
 export AbstractFrequencySegmentation, GlobalFrequency, PerSpectralWindow,
     ChannelBlocks, FreqGroups, BandGroups
-# Verbs, solver protocol, execution config.
+# Verbs and execution config.
 export fit
-export AbstractSolver, ExecutionConfig, ProgressLogger, mapsets, write!
+export ExecutionConfig, ProgressLogger, mapsets, write!
 export outer_executor, inner_executor
-export each_group, model_components, solution_name, solver_gauge
-export supports_antenna_heterogeneity
 export scale_weights!, weight_scales, normalize_by_autocorrelations!
 export signal_information, flag_low_signal!
 export apriori_calibrate!, TsysPlacement, ScanMean, LinearInTime, NearestInTime
@@ -95,6 +100,23 @@ export CalibrationSolution, ComponentFit
 export gains, plot_gain_phases
 export save_solution, load_solution
 
-# Unexported because the names are common: a solver author extends `solve`.
-public solve, SolveContext
+# The solver-authoring hooks.
+public AbstractSolver, solve, SolveContext, solver_model, solver_gauge, each_group
+public supports_antenna_heterogeneity, can_fit, validate_model, resolve_gauge
+
+function __init__()
+    Base.Experimental.register_error_hint(MethodError) do io, exc, _, _
+        f = exc.f
+        package, ext = if f in (load_uvfits, write_uvfits)
+            "FITSFiles", :GustavoFITSFilesExt
+        elseif f in (plot_gain_phases, Fring.plot_fringe_search, Fring.plot_coherence)
+            "Makie (or a backend such as CairoMakie)", :GustavoMakieExt
+        else
+            return
+        end
+        isnothing(Base.get_extension(Gustavo, ext)) &&
+            print(io, "\n$(nameof(f)) is defined by an extension: load $package first.")
+    end
+    return
+end
 end

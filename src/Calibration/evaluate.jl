@@ -102,7 +102,7 @@ Element type follows `eltype(θ)` (so AD / Reactant tracing flows through).
 """
 function evaluate_gains(lay::ParameterLayout, θ::AbstractVector)
     length(θ) == lay.nθ ||
-        error("evaluate_gains: θ has length $(length(θ)), expected $(lay.nθ)")
+        throw(DimensionMismatch("evaluate_gains: θ has length $(length(θ)), expected $(lay.nθ)"))
     T = float(eltype(θ))
     gains = Array{Complex{T}}(undef, lay.nchan, lay.ntime, lay.nant, lay.nfeed)
     pp = lay.plantree.phase
@@ -147,7 +147,7 @@ function evaluate_gains(
         chan_idx::AbstractVector{<:Integer}, ti_idx::AbstractVector{<:Integer},
     )
     length(θ) == lay.nθ ||
-        error("evaluate_gains: θ has length $(length(θ)), expected $(lay.nθ)")
+        throw(DimensionMismatch("evaluate_gains: θ has length $(length(θ)), expected $(lay.nθ)"))
     _check_window(chan_idx, lay.nchan, "chan_idx", "channel")
     _check_window(ti_idx, lay.ntime, "ti_idx", "time")
     T = float(eltype(θ))
@@ -197,7 +197,7 @@ function evaluate_gains(
         time_span = nothing,
     )
     length(θ) == lay.nθ ||
-        error("evaluate_gains: θ has length $(length(θ)), expected $(lay.nθ)")
+        throw(DimensionMismatch("evaluate_gains: θ has length $(length(θ)), expected $(lay.nθ)"))
     pp = _resolve_tree(lay.plantree.phase, solve_geom, target, chan_idx, ti_idx, time_span)
     lp = _resolve_tree(lay.plantree.logamp, solve_geom, target, chan_idx, ti_idx, time_span)
     T = float(eltype(θ))

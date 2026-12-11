@@ -8,7 +8,8 @@ Once a bandpass is divided out, every spectrum should be the source alone,
 flat in amplitude and phase. These functions measure how far corrected data
 are from that, compare bandpass models, and find where a station's bandpass
 changed between scans. They report what is left, a residual delay included,
-rather than fitting anything out of it.
+rather than fitting anything out of it. They are exported from `Gustavo.Fring`;
+a script that calls them starts with `using Gustavo, Gustavo.Fring`.
 
 - [`tss`](@ref): how far each corrected spectrum is from flat.
 - [`chi2`](@ref): the χ² of data against a model.

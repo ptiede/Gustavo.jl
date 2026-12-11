@@ -18,14 +18,3 @@ function check_layer_axes(reference, layers...)
     end
     return nothing
 end
-
-"""
-    feed_pairs(x) -> Vector{Tuple{Int, Int}}
-
-The `(feed_a, feed_b)` pair each product along the `Polarization` axis of `x`
-relates, so that `V[a, b, p] = g_a[feed_a] · S · conj(g_b[feed_b])`. A solver
-cube's lookup holds these pairs directly. A Measurement Set's labels are
-resolved through each antenna's receptors by
-[`feed_pairs(::XRadio.MeasurementSet)`](@ref feed_pairs(::XRadio.MeasurementSet)).
-"""
-feed_pairs(vis::AbstractDimArray) = collect(Tuple{Int, Int}, lookup(vis, Polarization))

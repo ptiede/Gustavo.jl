@@ -3,6 +3,7 @@ using Random
 using OffsetArrays: OffsetArray
 using DimensionalData: DimArray
 using Gustavo: Frequency, Ti, BaselineID, Polarization
+@isdefined(search_plane) || include("plane_search.jl")
 
 # An `AbstractArray` annotation promises the function works for any array — any
 # axes, and lazy wrappers as well as `Array`. These tests hold the package to
@@ -44,20 +45,15 @@ using Gustavo: Frequency, Ti, BaselineID, Polarization
         @test_throws DimensionMismatch FR._baseline_delay(z, freqs[1:(end - 1)])
     end
 
-    @testset "the 1-based paths declare themselves" begin
-        # `fringe_plane`'s lookups are the caller's `freqs`/`times`, so the
-        # block is read 1-based. Both the matrix and the vector path refuse —
-        # the vector path reshapes, which would otherwise drop the offset.
+    @testset "the search refuses a plane its coordinates do not label" begin
+        # The kernel reads `freqs[c]` for row `c` of the plane, so a plane whose
+        # axes differ from its coordinate vectors' is an error, not a read of
+        # whichever cells line up.
         freqs = collect(range(2.2e10, step = 2.0e6, length = 6))
         times = [0.0, 4.0]
         Vm = randn(MersenneTwister(8), ComplexF64, 6, 2)
         Wm = fill(1.0, 6, 2)
-        @test_throws ArgumentError FR.fringe_plane(shift(Vm), shift(Wm), freqs, times)
-        @test_throws ArgumentError FR.fringe_plane(
-            Vm, Wm, freqs, times; flags = shift(falses(6, 2))
-        )
-        Vv = Vm[:, 1]
-        @test_throws ArgumentError FR.fringe_plane(shift(Vv), shift(Wm[:, 1]), freqs, [0.0])
+        @test_throws DimensionMismatch search_plane(shift(Vm), shift(Wm), freqs, times, freqs[1], 0.0)
     end
 
     @testset "the fringe search is indifferent to lazy wrappers" begin
@@ -72,7 +68,7 @@ using Gustavo: Frequency, Ti, BaselineID, Polarization
         ]
         W = fill(1.0, nf, nt)
         opts = FR.FringeSearch(rate_window = (-0.1, 0.1))
-        d(v, w) = FR.baseline_fringe_search(FR.fringe_plane(v, w, freqs, times), f0, t0; opts)
+        d(v, w) = search_plane(v, w, freqs, times, f0, t0; opts)
         ref = d(V, W)
 
         # A contiguous view and a strided one carry the same data, so they must

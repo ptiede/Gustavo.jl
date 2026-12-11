@@ -98,8 +98,6 @@ end
     @test all(iszero, at(mbd, "A1"))
     @test maximum(abs, at(adhoc, "A2")) < 1.0e-12
     @test !all(iszero, at(adhoc, "A1"))
-    @test occursin("PinAntenna{String}(\"A1\")", fr.spec)
-    @test occursin("PinAntenna{String}(\"A2\")", ad.spec)
 
     by_name = ByComponent((; adhoc = PinAntenna("A2")); default = PinAntenna("A1"))
     _, ad2 = _fit_chain((FringeClosure(; gauge = PinAntenna("A1")), Adhoc(; gauge = by_name)), ps)
@@ -112,7 +110,6 @@ end
         sol = _fringe_fit(ps, FringeClosure(; gauge = PinAntenna(1)))
         fr = sol.components
         @test length(fr) == 3
-        @test sol.name === :fringe
 
         # `ncells` is the false-alarm family each recorded `pfa` was computed over.
         dets = fit(FringeSearch(), _build_fringe_ps(; nscans = 3, noise = 0.5)[1])
@@ -251,10 +248,9 @@ end
             ),
             ps; exec = ExecutionConfig(),
         )
-        @test [s.name for s in sols_full] == [:fringe, :bandpass, :adhoc]
-        # Bandpass after the fringe fit alone still solves a :bandpass stage.
+        # Bandpass after the fringe fit alone still solves the bandpass.
         _, sol_fb = _fit_chain((FringeClosure(; gauge), Bandpass(; model = _bandpass_model(), gauge)), ps)
-        @test sol_fb.name === :bandpass && !isempty(sol_fb.components)
+        @test haskey(sol_fb, :phase, :bandpass)
 
         # Any real `steer_cells`, and a Float32 station solve, agreeing with the default.
         @test FringeSearch(; steer_cells = 9).steer_cells === 9.0
@@ -349,7 +345,7 @@ end
         # A polynomial-in-frequency phase is a legitimate gain term that the
         # matched filter has no observable for: its θ block would stay at zero
         # while the solution looked fitted.
-        poly = CAL.GainComponent(CAL.PolynomialFreq(2); Ti = CAL.PerScan(), Feed = CAL.SharedFeeds())
+        poly = CAL.GainComponent(CAL.Polynomial{Frequency}(2); Ti = CAL.PerScan(), Feed = CAL.SharedFeeds())
         @test_throws "FringeClosure cannot fit the component" _fringe_fit(
             ps, FringeClosure(; model = merge(default_fringe_model(); phase = (; poly)), gauge = PinAntenna(1)),
         )
@@ -410,8 +406,6 @@ end
         # component", an implementation detail of the fringe fit.
         @test !(:matched_kind in names(Gustavo.Fring))
         @test !(:matched_kind in names(Gustavo))
-        @test :can_fit in names(Gustavo.Fring)
-        @test :validate_model in names(Gustavo.Fring)
     end
 
 end

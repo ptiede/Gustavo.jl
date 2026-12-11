@@ -345,7 +345,7 @@ end
 
 @testset "Adhoc models" begin
     comp = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = FRa.default_adhoc_phase_prior())
-    vet(model) = Gustavo.model_components(Adhoc(; model), nothing)
+    vet(model) = Gustavo.solver_model(Adhoc(; model), nothing)
     @test vet(FRa.default_adhoc_model()) isa CALa.GainModel
     @test vet(FRa.default_adhoc_model(; phase = IIDPrior(1.0))) isa CALa.GainModel
     @test_throws "exactly one per-integration phase component" vet(CALa.GainModel(; phase = (; a = comp, b = comp)))

@@ -466,7 +466,7 @@ one of them cancels from every correlation. The move `δ`, on the shared
 parameters only, is the one of least prior energy at `θ + δ` among those that
 change each shared value by its group's `c_g`, `J_s·δ = Σ_g c_g·1_g`, and meet
 the gauge's constraints on the shared values, `C·J_s·(θ + δ) = d`
-([`gauge_constraints`](@ref), one freedom per group). A group joined to a
+([`gauge_constraints`](@ref Gustavo.Calibration.gauge_constraints), one freedom per group). A group joined to a
 station gain without a shared part has no such freedom and keeps its values.
 The per-scan components and station gains without data are left to the
 priors. The gauge's constraints must be reachable by such a move; a model that

@@ -7,6 +7,7 @@
 # Shared usings/aliases (CAL/FP) and the `_coherence` metric.
 include("pipeline_helpers.jl")
 @isdefined(_build_fringe_ps) || include("synthetic_ps.jl")
+@isdefined(search_plane) || include("plane_search.jl")
 
 # Coherence of every cross-baseline product of a corrected set whose feed pair
 # satisfies `keep`.
@@ -84,7 +85,6 @@ end
         ), ps,
     )
     @test all(s -> s isa CAL.CalibrationSolution, sols)
-    @test [s.name for s in sols] == [:fringe, :bandpass, :adhoc]
     @test all(s -> !isempty(s.components), sols)
 
     corr = _calibrate_chain(sols, ps)
@@ -105,17 +105,11 @@ end
 
     @testset "save / load round-trip" begin
         path = tempname()
-        CAL.save_solution(path, OrderedDict(s.name => s for s in sols))
+        names = [:fringe, :bandpass, :adhoc]
+        CAL.save_solution(path, OrderedDict(zip(names, sols)))
         back = CAL.load_solution(path)
-        @test collect(keys(back)) == [s.name for s in sols]
-        for (sol, sol2) in zip(sols, values(back))
-            @test sol2.geom.times == sol.geom.times
-            @test sol2.geom.channel_freqs == sol.geom.channel_freqs
-            @test sol2.geom.channel_widths == sol.geom.channel_widths
-            @test sol2.components == sol.components
-            @test sol2.name == sol.name
-            @test sol2.spec == sol.spec
-        end
+        @test collect(keys(back)) == names
+        @test collect(values(back)) == sols
         bp, bp2 = sols[2], back[:bandpass]
         @test bp2.info.phase_status == bp.info.phase_status
         @test eltype(bp2.info.phase_status) == FP.TrackStatus
@@ -149,7 +143,7 @@ end
         sol = first(sols)
         @test occursin("CalibrationSolution", sprint(show, sol))
         @test occursin("CalibrationSolution", sprint(show, MIME"text/plain"(), sol))
-        @test occursin("Name      : fringe", sprint(show, MIME"text/plain"(), sol))
+        @test occursin("Components:", sprint(show, MIME"text/plain"(), sol))
         @test occursin("ComponentFit", sprint(show, first(sol.components)))
     end
 end
@@ -198,7 +192,7 @@ end
 
     # Adhoc's default carries the same tie: its compiled component is the
     # feed-common adhoc form.
-    t = Gustavo.model_components(Adhoc(; gauge = PinAntenna(1)), nothing)
+    t = Gustavo.solver_model(Adhoc(; gauge = PinAntenna(1)), nothing)
     @test t.phase.adhoc.Feed isa CAL.SharedFeeds
     @test t.logamp.adhoc.Feed isa CAL.SharedFeeds
 end
@@ -209,21 +203,21 @@ end
 
     # Compile-time vetting: the stage cannot address a single-feed tying...
     pf = default_adhoc_model(feed = CAL.PerFeed())
-    @test_throws "cannot fit the component" Gustavo.model_components(
+    @test_throws "cannot fit the component" Gustavo.solver_model(
         Adhoc(; model = default_adhoc_model(feed = CAL.SingleFeed(2)), gauge),
         nothing,
     )
     # ...and the stage solves exactly one phase component and at most one logamp.
     two = GainModel(; phase = (; a = pf.phase.adhoc, b = pf.phase.adhoc))
-    @test_throws "is not identifiable" Gustavo.model_components(
+    @test_throws "is not identifiable" Gustavo.solver_model(
         Adhoc(; model = two, gauge), nothing,
     )
     # ...and a state-space prior along time needs a proper start.
-    @test_throws "cannot fit the component" Gustavo.model_components(
+    @test_throws "cannot fit the component" Gustavo.solver_model(
         Adhoc(; model = default_adhoc_model(; phase = RandomWalkPrior(; σ = 0.1)), gauge), nothing,
     )
     la = GainModel(; phase = pf.phase, logamp = (; a = pf.logamp.adhoc, b = pf.logamp.adhoc))
-    @test_throws "at most one per-integration logamp component" Gustavo.model_components(
+    @test_throws "at most one per-integration logamp component" Gustavo.solver_model(
         Adhoc(; model = la, gauge), nothing,
     )
 
@@ -258,15 +252,6 @@ end
         @test size(Vf) == size(Vr)
         @test all(splat(same), zip(Vr, Vf))
         @test all(splat(same), zip(Wr, Wf))
-    end
-
-    # `post` runs on each corrected member: the same as applying it to every
-    # member of the corrected set.
-    halve(ms) = (parent(ms[:weight]) ./= 2; ms)
-    out_post = calibrate!(last(sols_ref), _calibrate_chain(sols_ref[1:(end - 1)], ps); post = halve)
-    for (k, ms) in pairs(out_fused)
-        @test parent(out_post[k][:weight]) == parent(ms[:weight]) ./ 2
-        @test isequal(parent(out_post[k][:visibility]), parent(ms[:visibility]))
     end
 end
 
@@ -652,7 +637,7 @@ end
     ps, _ = _build_fringe_ps(nspw = 4, nchan = 8, spw_sep = 1.5e8)
     geom = CAL.DataGeometry(ps)
     ax = FP._search_axes(geom.channel_freqs, geom.times, FP.FringeSearch(), ComplexF64)
-    @test ax.mbd !== nothing
+    @test ax.grid isa FP.MBDAxes
 
     gauge = PinAntenna(1)
     sols = _fit_chain(
@@ -672,32 +657,29 @@ end
 @testset "Threaded per-baseline search ≡ serial, and stage timers" begin
     ps, _ = _build_fringe_ps()
     geom = CAL.DataGeometry(ps)
-    det1 = FP.search_scan(ps, geom, FP.FringeSearch(); executor = SerialScheduler())
-    det4 = FP.search_scan(ps, geom, FP.FringeSearch(); executor = DynamicScheduler(; nchunks = 4))
+    det1 = scan_search(ps, geom; executor = SerialScheduler())
+    det4 = scan_search(ps, geom; executor = DynamicScheduler(; nchunks = 4))
     @test all(k -> isequal(parent(det1[k]), parent(det4[k])), keys(det1))
 
     # Stage timers land in the solution info and print; the progress callback
     # fires per completed scan of each pass (plus a done=0 pass announcement).
-    events = Tuple{Symbol, Int, Int}[]
+    events = Tuple{Int, Int}[]
     gauge = PinAntenna(1)
     sols = _fit_chain(
         (
             FringeClosure(; gauge), Bandpass(; model = _bandpass_model(), gauge),
             Adhoc(; gauge),
         ), ps;
-        exec = ExecutionConfig(progress = (st, d, t) -> push!(events, (st, d, t))),
+        exec = ExecutionConfig(progress = (d, t) -> push!(events, (d, t))),
     )
     ngroups = length(XRadio.groupby(ps, XRadio.ByScan()))
-    # Stages report under the search's name and each solver's `solution_name` name.
-    for st in (:fringe_search, :adhoc)
-        ev = [(d, t) for (s2, d, t) in events if s2 == st]
-        @test !isempty(ev)
-        total = ev[1][2]
-        st === :fringe_search && @test total == ngroups
-        @test sort([d for (d, _) in ev]) == collect(0:total)   # announcement + every scan
-        @test all(t == total for (_, t) in ev)
+    @test first(events) == (0, ngroups)                        # the search's pass comes first
+    starts = findall(e -> e[1] == 0, events)
+    for (a, b) in zip(starts, [starts[2:end] .- 1; length(events)])
+        total = events[a][2]
+        @test first.(events[a:b]) == 0:total                   # announcement + every scan
+        @test all(e -> e[2] == total, events[a:b])
     end
-    @test any(e -> e[1] === :bandpass, events)                 # bandpass enabled by default
     bandpass_info, adhoc_info = (s.info for s in sols[2:end])
     @test adhoc_info.t_pass > 0 && bandpass_info.t_pass >= 0
     @test all(s -> s.info.ntasks_used >= 1 && s.info.inner_tasks >= 1, sols[2:end])
@@ -712,18 +694,17 @@ end
 
     # The bandpass/adhoc chain still produces a working solve on a
     # single-scan set (the stage-B/bandpass/adhoc chain is intact).
-    ev2 = Tuple{Symbol, Int, Int}[]
+    ev2 = Tuple{Int, Int}[]
     gauge = PinAntenna(1)
     solsc = _fit_chain(
         (
             FringeClosure(; gauge), Bandpass(; model = _bandpass_model(), gauge),
             Adhoc(; gauge),
         ), ps;
-        exec = ExecutionConfig(progress = (st, d, t) -> push!(ev2, (st, d, t))),
+        exec = ExecutionConfig(progress = (d, t) -> push!(ev2, (d, t))),
     )
     @test all(s -> s isa CAL.CalibrationSolution, solsc)
-    bp2 = [(d, t) for (s2, d, t) in ev2 if s2 === :bandpass]
-    @test !isempty(bp2) && bp2[1][2] == 1                     # one scan in this set
+    @test !isempty(ev2) && all(e -> e[2] == 1, ev2)           # one scan in this set
     l2 = first(values(_calibrate_chain(solsc, ps)))
     b2 = findfirst(pr -> pr[1] != pr[2], collect(XRadio.baselines(l2)))
     @test _coherence(Gustavo._cell_plane(l2[:visibility], b2, 1), Gustavo._cell_plane(l2[:weight], b2, 1)) > 0.99

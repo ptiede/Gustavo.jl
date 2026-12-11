@@ -1,8 +1,7 @@
 # Internals
 
-Docstrings of unexported names: implementation machinery, extension-provided
-functions, and the hooks the authoring guides describe. None of this is
-stable API.
+Docstrings of private names: implementation machinery and extension-provided
+functions. None of this is stable API.
 
 ```@autodocs
 Modules = [Gustavo, Gustavo.Calibration, Gustavo.Fring]

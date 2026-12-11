@@ -178,6 +178,11 @@ struct DataGeometry
     nfeed::Int
 end
 
+Base.:(==)(a::DataGeometry, b::DataGeometry) =
+    all(f -> getfield(a, f) == getfield(b, f), fieldnames(DataGeometry))
+Base.hash(g::DataGeometry, h::UInt) =
+    foldl((h, f) -> hash(getfield(g, f), h), fieldnames(DataGeometry); init = hash(:DataGeometry, h))
+
 function DataGeometry(;
         times::AbstractVector{<:Real},
         channel_freqs::AbstractVector{<:Real},

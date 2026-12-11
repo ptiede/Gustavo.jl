@@ -148,7 +148,9 @@ and corrects the correlator's quantization loss from each antenna's
 `digitizer_levels` or a `quantization_efficiency` keyword, and [`calibrate!`](@ref), which divides a solution's gains out of the data. Each
 applies to one Measurement Set; a `ProcessingSet` is corrected member by
 member, `foreach(ms -> scale_weights!(ms, ws), values(ps))`, except
-`calibrate!`, which also takes a `ProcessingSet`. Data opened lazily must be
+`calibrate!`, which also takes a `ProcessingSet`. [`signal_information`](@ref)
+sums over every spectral window, so it and [`flag_low_signal!`](@ref) take only
+a `ProcessingSet`; `fit` and `calibrate` take either. Data opened lazily must be
 read into memory before it is corrected; `read(ms)` reads it into arrays of its
 own, so the store is left as it was. Data already in memory is changed in
 place: [`calibrate`](@ref) returns a corrected copy instead, and
@@ -191,9 +193,8 @@ object on the bandpass).
 **Verbs.** [`fit`](@ref) solves and returns a
 [`CalibrationSolution`](@ref Gustavo.Calibration.CalibrationSolution) without
 producing corrected data. [`calibrate!`](@ref) divides a solution's gains out
-of data in memory, applies the solution's flags, and runs its `post` function
-on each corrected Measurement Set; [`calibrate`](@ref) does the same to a copy
-and leaves the data passed to it as it was. `flag_bad = false, apply_flags =
+of data in memory and applies the solution's flags; [`calibrate`](@ref) does
+the same to a copy and leaves the data passed to it as it was. `flag_bad = false, apply_flags =
 false` divides out the gains without flagging, as suits data handed to a later
 fit.
 
@@ -204,7 +205,8 @@ a labeled `DimArray` (`c.params`), and the fit's diagnostics (`sol.info`).
 Any selection is itself a solution that applies, plots and differences like
 the whole: `sol[:phase]`, `sol[:phase, :mbd]` or `filter(pred, sol)`.
 [`gains`](@ref Gustavo.Calibration.gains) evaluates a selection's complex
-station gains as a labeled `DimArray`. Fits compose through the data: apply
+station gains as a labeled `DimArray`, and `gains(sol, ms)` the gains
+`calibrate!` divides out of `ms`. Fits compose through the data: apply
 one solution with [`calibrate!`](@ref) and fit the next model on the result. [`save_solution`](@ref Gustavo.Calibration.save_solution) /
 [`load_solution`](@ref Gustavo.Calibration.load_solution) round-trip it through
 a Zarr store, as they do a collection of solutions such as the per-scan fits

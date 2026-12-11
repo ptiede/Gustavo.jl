@@ -35,7 +35,7 @@ segment), sampled at the frequency segments' mean channel frequencies, and
 delay, which adds ``2\pi\tau(x_k - f_0)`` to ``L`` (see [The mean](@ref prior-level)). For the adhoc phase and log-amplitude, a
 track is one (station, feed node) over the accumulation periods (APs) of one
 scan, and ``L`` is the per-scan constant, which the priors and the gauge set (see
-[`solve_adhoc`](@ref)).
+[`Adhoc`](@ref Gustavo.Adhoc)).
 
 ## The OU prior and its MAP values
 
@@ -559,7 +559,7 @@ C\,J_s(\hat\theta + \delta) = d,
 ```
 
 with ``c_g`` one free phase per connected group ``g`` of shared values and
-``C\,x^s = d`` the gauge's constraints on them ([`gauge_constraints`](@ref)).
+``C\,x^s = d`` the gauge's constraints on them ([`gauge_constraints`](@ref Gustavo.Calibration.gauge_constraints)).
 The move changes no model visibility, so the calibrated data do not depend on
 the gauge; it moves ``\theta`` off the posterior mode by the prior energy along
 the freedoms, and the hyperparameters stay those fitted at the mode. Under

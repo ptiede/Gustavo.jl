@@ -1,10 +1,10 @@
 # ── Verbs: fit / calibrate ───────────────────────────────────────────────────
 #
 #     sol = fit(solver, ps)                        # solve
-#     calibrate!(sol, ps; post)                    # apply in place
+#     calibrate!(sol, ps)                          # apply in place
 #
 # `fit` runs a solver's `solve` on the data. `calibrate!` divides each
-# Measurement Set by the solution's gains, then applies its flags and `post`.
+# Measurement Set by the solution's gains, then applies its flags.
 
 # A solve's parallelism is across scan groups and, within a group, across
 # baselines; each task's WLS/QR solve is small. Multithreaded BLAS underneath
@@ -36,9 +36,8 @@ The solver carries its own gauge ([`solver_gauge`](@ref)); `fit` resolves its
 station codes against the data's antenna table. `exec` (an
 [`ExecutionConfig`](@ref)) supplies the schedulers and progress callback.
 
-The solution is a [`CalibrationSolution`](@ref): the solved components, the
-solver's diagnostics in `sol.info`, and the solver, its gauge included, as
-text in `sol.spec`.
+The solution is a [`CalibrationSolution`](@ref): the solved components and the
+solver's diagnostics in `sol.info`.
 """
 function StatsAPI.fit(
         solver::AbstractSolver, ps::XRadio.ProcessingSet;
@@ -68,8 +67,7 @@ calibrate(
 
 """
     calibrate!(sol::CalibrationSolution, ps::ProcessingSet;
-               flag_bad = true, apply_flags = true, post = identity,
-               exec = ExecutionConfig()) -> ps
+               flag_bad = true, apply_flags = true, exec = ExecutionConfig()) -> ps
     calibrate!(sol::CalibrationSolution, ms::MeasurementSet;
                flag_bad = true, apply_flags = true, exec = ExecutionConfig()) -> ms
 
@@ -77,8 +75,7 @@ Apply a fitted solution, or any selection of one (`sol[:phase]`,
 `sol[:phase, :mbd]`, `filter(pred, sol)`), to the data in place: each
 Measurement Set has the gains of the components `sol` holds divided out
 (`V → V / (g_a·conj(g_b))`, `w → w·|g_a g_b|²`), then the flags `sol`
-records and `post` applied. `post` modifies the Measurement Set it is handed
-and returns it. To keep the data, use [`calibrate`](@ref); `copy` and `read` of
+records applied. To keep the data, use [`calibrate`](@ref); `copy` and `read` of
 in-memory data share its arrays.
 
 ```julia
@@ -119,16 +116,14 @@ progress callback; a single Measurement Set uses only its `inner_executor`.
 """
 function calibrate!(
         sol::CalibrationSolution, ps::XRadio.ProcessingSet;
-        flag_bad::Bool = true, apply_flags::Bool = true, post = identity,
-        exec::ExecutionConfig = ExecutionConfig(),
+        flag_bad::Bool = true, apply_flags::Bool = true, exec::ExecutionConfig = ExecutionConfig(),
     )
     app = Calibration._applied(sol)
     flagged = apply_flags ? _solution_flag_sets(sol) : nothing
     geom = DataGeometry(ps)
     members = collect(values(ps))
-    _map_groups(members, zeros(Int, length(members)), exec; stage = :output) do ms
+    _map_groups(members, zeros(Int, length(members)), exec) do ms
         _apply_solution!(ms, app, geom, flagged; flag_bad, apply_flags, executor = inner_executor(exec))
-        _check_corrected(post, ms, post(ms))
     end
     return ps
 end
@@ -143,6 +138,20 @@ function calibrate!(
         flag_bad, apply_flags, executor = inner_executor(exec),
     )
 end
+
+"""
+    gains(sol::CalibrationSolution, ms::MeasurementSet) -> DimArray
+
+The gains [`calibrate!`](@ref)`(sol, ms)` divides out of `ms`, over
+`(Frequency, Ti, AntennaName, Feed)`: `ms`'s channels and times, in its own
+order, placed in `sol`'s segments as `calibrate!` places them, so `ms` need
+not be the data `sol` was fit on. The `AntennaName` axis holds `sol`'s
+stations, not `ms`'s: a baseline `(a, b)` on feeds `(fa, fb)` is divided by
+`g[a, fa] · conj(g[b, fb])`, and a station `sol` lacks has no gain.
+"""
+Calibration.gains(sol::CalibrationSolution, ms::XRadio.MeasurementSet) = gains(
+    sol, GeometryWindow(DataGeometry(_one_member(ms)), ms); time_span = _time_span(ms),
+)
 
 # `app`'s gains divided out of `ms`, then the baselines of `flagged` flagged.
 function _apply_solution!(
@@ -263,8 +272,7 @@ function _run_solver(solver::AbstractSolver, exec::ExecutionConfig, ps::XRadio.P
         ),
     )
     return CalibrationSolution(
-        ctx.model, ctx.layout, geom, ctx.θ, (; _run_info(groups, exec)..., _with_timing(info, ctx, t0)...);
-        name = solution_name(solver), spec = sprint(show, solver; context = :limit => true),
+        ctx.model, ctx.layout, geom, ctx.θ, (; _run_info(groups, exec)..., _with_timing(info, ctx, t0)...),
     )
 end
 
@@ -276,13 +284,13 @@ end
 # is rejected before any data is read.
 function _solver_context(solver::AbstractSolver, spec, gauge, groups, sizes, exec)
     antennas = spec.geom.antennas
-    model = Calibration.resolve(model_components(solver, spec), antennas, spec.geom)
+    model = Calibration.resolve(solver_model(solver, spec), antennas, spec.geom)
     supports_antenna_heterogeneity(solver) ||
         Calibration.require_antenna_uniform(model, antennas, string(nameof(typeof(solver))))
     layout = plan_parameters(model, antennas, spec.geom; require_nonempty = false)
     return SolveContext(
         model, layout, spec.geom, zeros(layout.nθ), gauge, length(antennas),
-        groups, sizes, exec, solution_name(solver), _PassTiming[],
+        groups, sizes, exec, _PassTiming[],
     )
 end
 

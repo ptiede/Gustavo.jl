@@ -28,7 +28,7 @@
 
 Robust loss family for the station solves — how strongly a row inconsistent
 with the closing solution is downweighted. Members: [`LeastSquares`](@ref),
-[`SoftL1`](@ref), [`Huber`](@ref), [`Cauchy`](@ref). Selected through
+[`SoftL1`](@ref), [`OutlierMixture`](@ref). Selected through
 [`Stationization`](@ref)'s `loss` field, scaled by its `loss_scale`.
 """
 abstract type AbstractRobustLoss end
@@ -49,23 +49,6 @@ a grossly inconsistent row contributes a bounded gradient instead of dominating
 the fit.
 """
 struct SoftL1 <: AbstractRobustLoss end
-
-"""
-    Huber()
-
-`ρ(u) = u` for `u ≤ 1`, `2√u − 1` beyond: full weight inside the scale, L1
-outside. Sharper than [`SoftL1`](@ref) at the transition.
-"""
-struct Huber <: AbstractRobustLoss end
-
-"""
-    Cauchy()
-
-`ρ(u) = ln(1 + u)`. Redescending — weight falls off as `1/u`, so a far outlier
-is suppressed much harder than under [`SoftL1`](@ref) or [`Huber`](@ref), at
-the cost of a loss that is no longer convex in the residual.
-"""
-struct Cauchy <: AbstractRobustLoss end
 
 """
     OutlierMixture(; peak_height = false, snr_max = nothing)
@@ -109,8 +92,6 @@ end
 # ρ′(u): the IRLS weight multiplier at normalized squared residual `u ≥ 0`.
 robust_weight(::LeastSquares, u::Real) = one(u)
 robust_weight(::SoftL1, u::Real) = inv(sqrt(1 + u))
-robust_weight(::Huber, u::Real) = u <= 1 ? one(u) : inv(sqrt(u))
-robust_weight(::Cauchy, u::Real) = inv(1 + u)
 
 """
     Stationization(; eltype = Float64, pfa_max, weak_sys_scale, loss, loss_scale,
@@ -139,8 +120,9 @@ Every correlation product contributes a row to each system the model has;
 which parameters a row touches is set by the model's feed tying.
 
 `loss`/`loss_scale`/`irls_iters` control robust downweighting. The default
-`loss = LeastSquares()` does none. Under any other loss, after each solve, each row's weight is rescaled by
-`robust_weight(loss, (z/loss_scale)^2)` at its noise-normalized residual
+`loss = LeastSquares()` does none. Under `SoftL1`, and in the `SoftL1` solve an
+`OutlierMixture` starts from, after each solve, each row's weight is rescaled by
+`robust_weight(SoftL1(), (z/loss_scale)^2)` at its noise-normalized residual
 `z = resid·√w`, and the system re-solved, up to `irls_iters` times. A false
 fringe is closure-inconsistent, lands far out in `z`, and is suppressed.
 Weights come from the noise model rather than the residual spread, so

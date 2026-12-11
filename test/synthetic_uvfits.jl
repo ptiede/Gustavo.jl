@@ -27,6 +27,8 @@ Write a UVFITS file holding one record per entry of `times` (Unix seconds),
   the column): the AN table.
 - `scans`: one `(start, stop)` window in Unix seconds per NX row; `nothing` writes no NX table.
 - `bunit`: the `BUNIT` card, or `nothing` to omit it.
+- `scaling`: `(bscale, bzero)` to store the data array as `(value - bzero) / bscale`
+  under matching `BSCALE` and `BZERO` cards, or `nothing` to write neither.
 - `object`, `ra`, `dec` (degrees), `telescope`, `instrume`, `rdate`, and the
   AN table's Earth-orientation cards `gstia0`, `degpdy`, `ut1utc`, `polarx`,
   `polary`, `datutc`, `xyzhand`, `poltype`.
@@ -44,7 +46,7 @@ function write_synthetic_uvfits(
         polaa = zeros(length(antennas)), polab = zeros(length(antennas)),
         diameter = fill(25.0, length(antennas)),
         scans = [(minimum(times) - 1, maximum(times) + 1)],
-        bunit = "JY",
+        bunit = "JY", scaling = nothing,
         object = "3C273", ra = 187.27791667, dec = 2.05238889,
         telescope = "SYNTH", instrume = "SYNTHCORR", rdate = "2024-04-08",
         gstia0 = 196.74, degpdy = 360.9856, ut1utc = -0.02, polarx = 0.1, polary = 0.3,
@@ -56,6 +58,10 @@ function write_synthetic_uvfits(
     raw[:, 1, :, 1, :, 1, 1] .= real.(vis)
     raw[:, 2, :, 1, :, 1, 1] .= imag.(vis)
     raw[:, 3, :, 1, :, 1, 1] .= weights
+    if !isnothing(scaling)
+        bscale, bzero = scaling
+        raw .= (raw .- bzero) ./ bscale
+    end
 
     # The integer Julian Day and the fraction of it, as AIPS splits them.
     day = floor.(_JD_UNIX_EPOCH .+ times ./ 86400)
@@ -71,7 +77,7 @@ function write_synthetic_uvfits(
     push!(params, :DATE => T[day frac], :data => raw)
 
     cards = Card[
-        Card("NAXIS", 7), Card("EXTEND", true),
+        Card("EXTEND", true),
         Card("OBJECT", object), Card("TELESCOP", telescope), Card("INSTRUME", instrume),
         Card("DATE-OBS", rdate), Card("EQUINOX", 2000.0),
         Card("CTYPE2", "COMPLEX"), Card("CRVAL2", 1.0), Card("CDELT2", 1.0), Card("CRPIX2", 1.0),
@@ -86,6 +92,7 @@ function write_synthetic_uvfits(
         Card("OBSRA", ra), Card("OBSDEC", dec),
     ]
     isnothing(bunit) || push!(cards, Card("BUNIT", bunit))
+    isnothing(scaling) || push!(cards, Card("BSCALE", scaling[1]), Card("BZERO", scaling[2]))
     primary = HDU(FITSFiles.Random, (; params...), cards)
 
     nant = length(antennas)
@@ -124,7 +131,7 @@ function write_synthetic_uvfits(
     )
 
     rdate_unix = (datetime2julian(DateTime(Date(rdate))) - _JD_UNIX_EPOCH) * 86400
-    isnothing(scans) && (write(path, HDU[primary, an, fq]); return path)
+    isnothing(scans) && (write(path, HDU[primary, an, fq]; check = false); return path)
     nx = HDU(
         Bintable, (;
             TIME = [((lo + hi) / 2 - rdate_unix) / 86400 for (lo, hi) in scans],
@@ -135,7 +142,7 @@ function write_synthetic_uvfits(
         ), Card[Card("EXTNAME", "AIPS NX")]
     )
 
-    write(path, HDU[primary, an, fq, nx])
+    write(path, HDU[primary, an, fq, nx]; check = false)
     return path
 end
 

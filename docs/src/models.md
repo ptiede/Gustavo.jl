@@ -57,7 +57,7 @@ Two rules of thumb anchor the vocabulary:
 | [`Delay`](@ref)`()` | `2π·τ·(f − f0)` | delay `τ` (s) |
 | [`Rate`](@ref)`()` | `2π·ṙ·(t − t0)` | fringe rate `ṙ` (Hz), `t0` the segment's own mean epoch |
 | [`Dispersion`](@ref)`()` | `K·θ·(1/f0 − 1/f)` | differential TEC `θ` (TECU) |
-| [`PolynomialFreq`](@ref)`(n)` / [`PolynomialTime`](@ref)`(n)` | `Σ cᵈ·xᵈ`, `d = 1…n`, over the segment-normalized axis coordinate | `n` coefficients per segment (the constant belongs to a `ConstantTerm`) |
+| [`Polynomial`](@ref)`{Frequency}(n)` / `Polynomial{Ti}(n)` | `Σ cᵈ·xᵈ`, `d = 1…n`, over the segment-normalized axis coordinate | `n` coefficients per segment (the constant belongs to a `ConstantTerm`) |
 
 A term contributes to whichever group (`phase` or `logamp`) its component is
 placed in. New terms are added with five small methods — see

@@ -9,7 +9,11 @@ model it solves and fits it, reading each scan group through
 [`each_group`](@ref) as many times as its solve needs. This page is the solver contract, followed by a
 worked example: the shipped per-integration gain solver, [`Adhoc`](@ref).
 
-A solver is an [`AbstractSolver`](@ref), which solves gains. Corrections, which
+A solver is an [`AbstractSolver`](@ref): `fit(solver, data)` takes a solver and
+data to a [`CalibrationSolution`](@ref). The fringe closure is the one fit that
+does not start from data: `fit(::FringeClosure, detections)` takes the detections
+a [`FringeSearch`](@ref Gustavo.Fring.FringeSearch) returns, and `FringeClosure`
+is not an `AbstractSolver`. Corrections, which
 change the data a later fit reads, are functions that modify a Measurement Set
 in place and return it, such as [`scale_weights!`](@ref) and
 [`calibrate!`](@ref); they are applied to the data before `fit` is called.
@@ -20,11 +24,16 @@ An `AbstractSolver` subtype implements [`solve`](@ref) and some of these hooks:
 
 | Hook | Answers | Default |
 |:-----|:--------|:--------|
-| [`model_components`](@ref) | what gain model does this solver solve? | no components |
-| [`solution_name`](@ref) | the name of the solver's solution (`sol[:name]`) | `:nothing` |
+| [`solver_model`](@ref) | what gain model does this solver solve? | no components |
 | [`solver_gauge`](@ref) | the gauge that fixes the solver's undetermined station values | `nothing` |
 | [`solve`](@ref) | fill θ; return diagnostics | required |
 | [`supports_antenna_heterogeneity`](@ref) | can the solver loop over ragged station blocks? | `false` |
+| [`can_fit`](@ref) | can the solver fit this component? | `false` |
+| [`validate_model`](@ref) | does the whole model meet the solver's requirements? | accepts |
+
+The hooks are `public` in `Gustavo` but not exported, so a solver defined
+outside the package extends them qualified, `Gustavo.solve(s::MySolver, ctx) = …`.
+The worked example below is Gustavo's own code, written inside the module.
 
 The execution model behind them:
 
@@ -40,7 +49,7 @@ The execution model behind them:
   of the returned gauge against the run's antenna table and hands the result to
   `solve` as `ctx.gauge`. A solver without a `solver_gauge` method has none:
   `ctx.gauge` is `nothing`.
-- **Each solver solves its own private θ.** `model_components(solver, spec)`
+- **Each solver solves its own private θ.** `solver_model(solver, spec)`
   compiles to a per-solver parameter layout; no solver's θ block is shared with
   or visible to another fit's. Gains compose multiplicatively across fits,
   so a solver needing "the same" column as an earlier fit compiles its own
@@ -67,13 +76,12 @@ Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge} <: AbstractSolver
     model::M = Fring.default_adhoc_model()
     gauge::G = ZeroSumPhase()
 end
-solution_name(::Adhoc) = :adhoc
 ```
 
-`model_components` returns that model after vetting it against the solver,
+`solver_model` returns that model after vetting it against the solver,
 before any data is read: every component must pass
-[`can_fit`](@ref Gustavo.Fring.can_fit) for the solver, and the whole tree
-must pass [`validate_model`](@ref Gustavo.Fring.validate_model). A rejected
+[`can_fit`](@ref) for the solver, and the whole tree
+must pass [`validate_model`](@ref). A rejected
 component throws, naming what the solver accepts, rather than leaving a θ
 block at zero:
 
@@ -81,7 +89,7 @@ block at zero:
 Fring.can_fit(::Adhoc, tc, geom) = Fring._fits_adhoc_track(tc)
 Fring.validate_model(::Adhoc, model) = Fring._validate_adhoc_model(model)
 
-model_components(s::Adhoc, spec) = _vet_model(
+solver_model(s::Adhoc, spec) = _vet_model(
     s, s.model,
     "`Adhoc` fits a phase and an optional logamp `GainComponent(ConstantTerm(); Ti = PerIntegration(), " *
         "Frequency = GlobalFrequency(), Feed = SharedFeeds() or PerFeed(), prior = " *

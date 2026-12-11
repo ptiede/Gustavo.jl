@@ -11,7 +11,7 @@ module Fring
 
 using OhMyThreads: tforeach, tmap, DynamicScheduler, SerialScheduler, TaskLocalValue
 using ..Gustavo: Frequency, BaselineID, Feed, FeedNode, Polarization, Scan, AntennaPair, FeedPair, SpectralWindow, AntennaName,
-    feed_pairs, check_layer_axes, _cell_plane, max_tasks
+    feed_pairs, check_layer_axes, _cell_plane, max_tasks, _one_member
 using ..Calibration
 import XRadio
 import LinearSolve
@@ -21,7 +21,10 @@ import SelectedInversion
 using OrderedCollections: OrderedDict
 using DensityInterface: logdensityof
 using Distributions: LogNormal, Chisq, ccdf, Rician, logpdf
-using ..Calibration: ComponentPlan, GeometryWindow,
+using ..Calibration: DataGeometry, GeometryWindow, GaugeFreedom, GaugeFreedoms, term_axes, resolve_prior,
+    phase_components, logamp_components, plan_parameters, antenna_blocks, fringe_freq_groups,
+    segment_groups, time_segment_ids, is_fixed_hyper, gauge_antenna_order
+using ..Calibration: ComponentPlan,
     _flatten_components, _component_leaf, _feed_node, nfeed_blocks, nparams_per_block, _block_index, component_is_per_scan,
     _segment_lookup, _frequency_segment_lookup, _time_segment_lookup,
     _freq_group_ranges, _init_moments, _call_string, _gauge_system, _gauge_for, _leaf_paths
@@ -76,8 +79,7 @@ include("Fring/bandpass_diagnostics.jl")
     plot_fringe_search(parent, m; zoom)
 
 HOPS-style fringe-search diagnostic for one baseline of one scan — the plot for
-judging a suspected false fringe, from [`fringe_search_map`](@ref) or
-[`baseline_fringe_map`](@ref). Draws the delay–rate matched-filter SNR
+judging a suspected false fringe, from [`fringe_search_map`](@ref). Draws the delay–rate matched-filter SNR
 surface with delay/rate cross-sections through the peak, titled with the map's
 `refdims` (scan, baseline, feed pair), the refined detection (delay, rate,
 SNR) and its false-alarm probability. A real
@@ -106,24 +108,24 @@ interval. Provided by `GustavoMakieExt`.
 """
 function plot_coherence end
 
-export FringeSearch, baseline_fringe_search, fringe_plane
-export AbstractSearchAlgorithm, FullGrid, HierarchicalMBD
-export FringeSearchMap, FringeDelay, FringeRate, baseline_fringe_map, fringe_search_map, fringe_pfa, fringe_snr_cut
+export FringeSearch, FullGrid, HierarchicalMBD
+export FringeSearchMap, FringeDelay, FringeRate, fringe_search_map, fringe_pfa, fringe_snr_cut
 export Stationization, antenna_closure_residuals
-export AbstractRobustLoss, LeastSquares, SoftL1, Huber, Cauchy, OutlierMixture
-export solve_adhoc, default_adhoc_model, default_adhoc_phase_prior, default_adhoc_logamp_prior
+export LeastSquares, SoftL1, OutlierMixture
+export default_fringe_model, default_adhoc_model, default_adhoc_phase_prior, default_adhoc_logamp_prior
 export JointSmoother
 export TrackStatus, TrackNoData, TrackSolved, TrackFlat
 export fringe_snr_table, fringe_detections, cat_scans
-export fringe_antenna_solutions
-export baseline_spectra, freq_group_coherence, fringe_freq_groups, FreqGroup, Triangle
+export fringe_antenna_solutions, fringe_antenna_flags
+export baseline_spectra, freq_group_coherence
 export normalized_residuals, scan_intervals, step_tests
 export chi2, tss
-export fringe_antenna_flags
 export baseline_delays, delay_closure
-export can_fit, validate_model
-export BandGroups, default_fringe_model
 export plot_fringe_search, plot_coherence
 export coherence_report, AveragingTime, AveragingBandwidth
+
+# For solver authors.
+public AbstractRobustLoss, FreqGroup, Triangle
+public can_fit, validate_model
 
 end

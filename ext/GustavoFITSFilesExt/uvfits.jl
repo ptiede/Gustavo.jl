@@ -1,7 +1,6 @@
 using FITSFiles
 using FITSFiles: HDU
 using Dates: Dates, Date, DateTime, datetime2julian, @dateformat_str
-using Mmap: Mmap
 using OrderedCollections: OrderedDict
 import XRadio
 using XRadio:
@@ -392,29 +391,6 @@ function _assign_records_to_nx_rows(
     return _assign_records_to_nx_rows_by_time(obs_time, nx_lower, nx_upper, slack)
 end
 
-_is_lazy_random(data) = data isa FITSFiles.LazyStructuredData && data.hdu_type === FITSFiles.Random
-
-"""
-    RandomGroups{T, A, S}
-
-The random-groups data unit of a UVFITS primary HDU, read in place: `data`
-holds the unit's values in file (big-endian) byte order, typically a memory
-map of the file. Each of the `nrecords` records is `reclen` values: `nparams`
-parameters, then the data array, whose COMPLEX, STOKES, FREQ and IF axes have
-lengths `dims` and element strides `strides`. `scale` and `zero` are the data
-array's BSCALE and BZERO.
-"""
-struct RandomGroups{T, A <: AbstractVector{T}, S <: Real}
-    data::A
-    nparams::Int
-    reclen::Int
-    nrecords::Int
-    dims::NTuple{4, Int}
-    strides::NTuple{4, Int}
-    scale::S
-    zero::S
-end
-
 function _random_groups_type(cards)
     bitpix = card_value(cards, "BITPIX")
     bitpix == -32 && return Float32
@@ -422,67 +398,52 @@ function _random_groups_type(cards)
     throw(ArgumentError("load_uvfits: BITPIX = $bitpix; only Float32 (-32) and Float64 (-64) random groups are supported"))
 end
 
-# The data unit of `io` starting at byte `offset`, laid out as `cards` state.
-function RandomGroups(cards, io::IO, offset::Integer)
-    T = _random_groups_type(cards)
-    naxis = _naxis(cards)
-    len = [Int(card_value(cards, "NAXIS$i")) for i in 1:naxis]
-    first(len) == 0 || throw(ArgumentError("load_uvfits: NAXIS1 = $(first(len)); a random-groups primary HDU has NAXIS1 = 0"))
-    stride = cumprod([1; len[2:(end - 1)]])
+# The random-groups data array `data`, indexed `(record, NAXIS2, …, NAXISn)`, as a
+# lazy `(record, COMPLEX, STOKES, FREQ, IF)` array; IF has length 1 when the file
+# has no IF axis.
+function _visibility_cube(cards, data)
+    _random_groups_type(cards)
     function axis(name)
         i = _find_axis(cards, ==(name))
         isnothing(i) && throw(ArgumentError("load_uvfits: the primary HDU has no $name axis"))
         return i
     end
     complex_, stokes, freq = axis("COMPLEX"), axis("STOKES"), axis("FREQ")
-    if_ = _find_axis(cards, ==("IF"))
-    len[complex_] == 3 || throw(
+    if_ = something(_find_axis(cards, ==("IF")), ndims(data) + 1)
+    size(data, complex_) == 3 || throw(
         ArgumentError(
-            "load_uvfits: the COMPLEX axis has $(len[complex_]) entries; " *
+            "load_uvfits: the COMPLEX axis has $(size(data, complex_)) entries; " *
                 "a record states real, imaginary and weight"
         )
     )
-    rest = setdiff(2:naxis, (complex_, stokes, freq, something(if_, 0)))
-    all(d -> len[d] == 1, rest) || throw(
+    kept = (1, complex_, stokes, freq, if_)
+    all(d -> d in kept || size(data, d) == 1, 2:ndims(data)) || throw(
         ArgumentError("load_uvfits: the data array has more than one pixel along an axis other than COMPLEX, STOKES, FREQ and IF")
     )
-    axes_ = (complex_, stokes, freq)
-    dims = (map(d -> len[d], axes_)..., isnothing(if_) ? 1 : len[if_])
-    strides = (map(d -> stride[d - 1], axes_)..., isnothing(if_) ? 0 : stride[if_ - 1])
+    no_if = if_ > ndims(data) ? (1:1,) : ()
+    cube = view(data, ntuple(d -> d in kept ? Colon() : 1, ndims(data))..., no_if...)
+    retained = sort(collect(kept))
+    return PermutedDimsArray(cube, map(d -> findfirst(==(d), retained), kept))
+end
+
+# BZERO + BSCALE·x. A zero BZERO is not added: `-0.0 + 0.0` is `+0.0`, and a
+# `-0.0` weight is a flag.
+_physical(x, bscale, bzero) = iszero(bzero) ? bscale * x : muladd(bscale, x, bzero)
+
+# The parameters by PTYPE name, from FITSFiles' mapped raw `fields`: a Vector
+# for a unique name and an `nrecords × k` Matrix for a name given `k` times
+# (AIPS writes DATE twice). A parameter with a PSCAL or PZERO is scaled in
+# Float64: a Julian-day PZERO parses as Float32, which has no room for the
+# time of day.
+function _parameters(fields, cards)
     nparams = Int(something(card_value(cards, "PCOUNT"), 0))
-    reclen = nparams + prod(len[2:end])
-    nrecords = Int(something(card_value(cards, "GCOUNT"), 1))
-    data = Mmap.mmap(io, Vector{T}, nrecords * reclen, offset)
-    scale, zero = promote(something(card_value(cards, "BSCALE"), 1.0), something(card_value(cards, "BZERO"), 0.0))
-    return RandomGroups(data, nparams, reclen, nrecords, dims, strides, scale, zero)
-end
-
-_record_start(g::RandomGroups, r) = firstindex(g.data) + (r - 1) * g.reclen
-
-# Value `part` (1 real, 2 imaginary, 3 weight) of polarization `p`, channel `c`
-# and IF `i` in record `r`, with BSCALE and BZERO applied in the file's type.
-@inline function _sample(g::RandomGroups{T}, r, part, p, c, i) where {T}
-    s = g.strides
-    x = ntoh(g.data[_record_start(g, r) + g.nparams + (part - 1) * s[1] + (p - 1) * s[2] + (c - 1) * s[3] + (i - 1) * s[4]])
-    return isone(g.scale) && iszero(g.zero) ? x : T(g.zero + g.scale * x)
-end
-
-# The parameters by PTYPE name: a Vector for a unique name and an
-# `nrecords × k` Matrix for a name given `k` times (AIPS writes DATE twice).
-# A parameter with a PSCAL or PZERO is scaled in Float64: a Julian-day PZERO
-# parses as Float32, which has no room for the time of day.
-function _parameters(g::RandomGroups{T}, cards) where {T}
-    raw = Matrix{T}(undef, g.nparams, g.nrecords)
-    for r in axes(raw, 2), j in axes(raw, 1)
-        raw[j, r] = ntoh(g.data[_record_start(g, r) + j - 1])
-    end
-    names = [rstrip(string(card_value(cards, "PTYPE$j"))) for j in 1:g.nparams]
+    names = [rstrip(string(card_value(cards, "PTYPE$j"))) for j in 1:nparams]
     columns = map(unique(names)) do name
         js = findall(==(name), names)
-        values = map(js) do j
-            v = raw[j, :]
+        raw = collect(getproperty(fields, Symbol(name)))
+        values = map(js, eachcol(reshape(raw, size(raw, 1), :))) do j, v
             scale, zero = something(card_value(cards, "PSCAL$j"), 1), something(card_value(cards, "PZERO$j"), 0)
-            isone(scale) && iszero(zero) ? v : Float64(zero) .+ Float64(scale) .* v
+            isone(scale) && iszero(zero) ? collect(v) : Float64(zero) .+ Float64(scale) .* v
         end
         Symbol(name) => (length(js) == 1 ? only(values) : reduce(hcat, values))
     end
@@ -494,8 +455,8 @@ end
 # channels of one window; IFs of several channels are one window each, channel
 # `k` of IF `i` at `IF FREQ[i] + (k - CRPIX) * CH WIDTH[i]` from the reference
 # frequency.
-function _windows(setup, data_unit::RandomGroups, crpix)
-    _, _, nchan, nif = data_unit.dims
+function _windows(setup, cube, crpix)
+    _, _, _, nchan, nif = size(cube)
     if nchan == 1
         return [(; setup, cells = [(1, i) for i in 1:nif])]
     end
@@ -524,19 +485,18 @@ function _visibility_units(cards, path)
 end
 
 function _read_uvfits(path, element_type, gap)
-    fid = FITSFiles.fits(path)
+    fid = FITSFiles.fits(path; access = :mapped, scale = false)
     primary_hdu = fid[1]
-    cards = primary_hdu.cards
-    primary_lazy = getfield(primary_hdu, :data)
-    _is_lazy_random(primary_lazy) || throw(
+    primary_hdu isa HDU{Random} || throw(
         ArgumentError(
-            "load_uvfits: the primary HDU of $(path) is not random-group data read from disk " *
-                "(FITSFiles returned $(typeof(primary_lazy))). A UVFITS file holds its " *
+            "load_uvfits: the primary HDU of $(path) is not random-group data " *
+                "(FITSFiles read $(typeof(primary_hdu))). A UVFITS file holds its " *
                 "visibilities as random groups in the primary HDU; check that the file is UVFITS."
         )
     )
-    data_unit = open(io -> RandomGroups(cards, io, primary_lazy.begpos), primary_lazy.filnam)
-    dt = _parameters(data_unit, cards)
+    cards = primary_hdu.cards
+    cube = _visibility_cube(cards, primary_hdu.data.data)
+    dt = _parameters(primary_hdu.data, cards)
     # Multi-AN-extver files carry one AN table per subarray.
     an_hdus = HDU[]
     fq_hdu = nothing
@@ -554,12 +514,12 @@ function _read_uvfits(path, element_type, gap)
     isempty(an_hdus) && error("load_uvfits: no AIPS AN HDU found in $(path)")
     isnothing(fq_hdu) && error("load_uvfits: no AIPS FQ HDU found in $(path)")
 
-    T = isnothing(element_type) ? eltype(data_unit.data) : element_type
+    T = isnothing(element_type) ? eltype(cube) : element_type
 
-    aips_codes, pol_labels, perm = parse_stokes_axis(cards, data_unit.dims[2])
+    aips_codes, pol_labels, perm = parse_stokes_axis(cards, size(cube, 3))
     antenna_tables = [_read_antenna_table(h) for h in an_hdus]
     _check_stokes_vs_poltya(aips_codes, first(antenna_tables))
-    freq_setups, fq_frqsels = _read_frequency_setups(cards, fq_hdu.data, data_unit.dims[4])
+    freq_setups, fq_frqsels = _read_frequency_setups(cards, fq_hdu.data, size(cube, 5))
     src_info = _build_source_info(primary_hdu)
 
     # AIPS UVFITS stores DATE as two PTYPE columns, split one of two ways:
@@ -616,8 +576,8 @@ function _read_uvfits(path, element_type, gap)
     record_nx_row, nx_freqid, nx_subarray = if isnothing(nx)
         _scans_at_gaps(obs_time, gap), Int32[], Int32[]
     else
-        # Materialize the NX columns up front: they come back as lazy
-        # `DiskArrays`-backed broadcasts. Each NX row defines one MSv4 partition.
+        # Materialize the NX columns up front: they are read lazily from the file.
+        # Each NX row defines one MSv4 partition.
         # AIPS NX has no SCAN_NUMBER column, so the row index becomes the
         # canonical scan label.
         nx_time::Vector{Float64} = Float64.(collect(nx.TIME))
@@ -731,7 +691,9 @@ function _read_uvfits(path, element_type, gap)
     isempty(groups) && error("load_uvfits: no records in $(path)")
 
     shared = (;
-        data_unit, stokes_perm = perm, unrecorded = Complex{T}(NaN, NaN),
+        cube, stokes_perm = perm, unrecorded = Complex{T}(NaN, NaN),
+        bscale = Float64(something(card_value(cards, "BSCALE"), 1.0)),
+        bzero = Float64(something(card_value(cards, "BZERO"), 0.0)),
         uvw_raw, obs_time, bl_pairs, inttim, pol_labels,
         units = _visibility_units(cards, path),
         source = src_info,
@@ -750,7 +712,7 @@ function _read_uvfits(path, element_type, gap)
     freq_axis = _find_axis(cards, ==("FREQ"))
     crpix = Float64(something(card_value(cards, "CRPIX$freq_axis"), 1.0))
     for ((scan, spw, sub), records) in groups
-        windows = _windows(freq_setups[spw], data_unit, crpix)
+        windows = _windows(freq_setups[spw], cube, crpix)
         for (w, window) in pairs(windows)
             spw_id = (spw - 1) * length(windows) + w - 1
             parts = [source_key, "spw_$spw_id"]
@@ -843,7 +805,8 @@ function _measurement_set(shared, records, scan_name, spw_id, window, tab)
         throw(ArgumentError("load_uvfits: BASELINE names antenna $a, which the AN table does not number"))
     end
 
-    setup, cells, data_unit, perm = window.setup, window.cells, shared.data_unit, shared.stokes_perm
+    setup, cells, cube, perm = window.setup, window.cells, shared.cube, shared.stokes_perm
+    bscale, bzero = shared.bscale, shared.bzero
     npol, nchan = length(perm), length(cells)
     C = typeof(shared.unrecorded)
     shape = (npol, nchan, length(pairs_), length(times))
@@ -876,8 +839,8 @@ function _measurement_set(shared, records, scan_name, spw_id, window, tab)
         end
         isnothing(effective) || (effective[b, k] = shared.inttim[r])
         for (c, (f, i)) in pairs(cells), p in 1:npol
-            sample(part) = _sample(data_unit, r, part, perm[p], f, i)
-            w = real(C)(sample(3))
+            s = perm[p]
+            w = real(C)(_physical(cube[r, 3, s, f, i], bscale, bzero))
             isfinite(w) || throw(
                 ArgumentError("load_uvfits: record $r carries weight $w, which states neither a weight nor a flag")
             )
@@ -888,7 +851,7 @@ function _measurement_set(shared, records, scan_name, spw_id, window, tab)
             # casacore FitsIDItoMS.cc: "FITS-IDI convention is conjugate of AIPS and CASA
             # convention"). (u,v,w) and the 256·a1+a2 baseline codes agree too, so only
             # UVW's units change on this boundary.
-            v = C(sample(1), sample(2))
+            v = C(_physical(cube[r, 1, s, f, i], bscale, bzero), _physical(cube[r, 2, s, f, i], bscale, bzero))
             vis[q, c, b, k] = reversed ? conj(v) : v
             # UVFITS records a flag as a negative weight, `-0.0` included; its
             # magnitude is the weight the sample would have had.

@@ -7,7 +7,6 @@
 
 const CALc = Gustavo.Calibration
 
-_halve_weights(ms) = (parent(ms[:weight]) ./= 2; ms)
 
 # A solution over `geom` with a per-(scan, window) phase and a per-channel
 # amplitude, each per feed, set to seeded random values.
@@ -19,7 +18,7 @@ function _hand_solution(geom; info = (;), seed = 7)
     layout = CALc.plan_parameters(model, geom.antennas, geom)
     θ = 0.3 .* randn(StableRNG(seed), layout.nθ)
     return CALc.CalibrationSolution(
-        model, layout, geom, θ, info; name = :hand,
+        model, layout, geom, θ, info,
     )
 end
 
@@ -118,8 +117,33 @@ end
         @test _division_error(calibrate!(onewin, fresh()), ms, onewin, own) < 1.0e-6
     end
 
+    @testset "gains(sol, ms) are the gains calibrate divides by" begin
+        # The fit's scans and channels, the second scan at times the fit does not hold.
+        resampled, _ = _build_fringe_ps(; nscans = 2, nspw = 2, ntime = 5, scan_gap = 1000.0)
+        shifted = read(last(collect(values(resampled))))
+        @test !issubset(XRadio.times(shifted), sol.geom.times)
+        for m in (ms, shifted)
+            g = CALc.gains(sol, m)
+            @test lookup(g, Frequency) ≈ lookup(m, Frequency)
+            @test lookup(g, Ti) ≈ XRadio.times(m)
+            @test lookup(g, AntennaName) == sol.geom.antennas
+            out = calibrate(sol, m; flag_bad = false, apply_flags = false)
+            names, feeds = collect(XRadio.baselines(m)), Gustavo.feed_pairs(m)
+            worst = 0.0
+            for p in axes(feeds, 1), bi in axes(feeds, 2), c in axes(g, 1), t in axes(g, 2)
+                (a, b), (fa, fb) = names[bi], feeds[p, bi]
+                gain(s, f) = g[Frequency(c), Ti(t), AntennaName(At(s)), Feed(f)]
+                cell = (Polarization(p), BaselineID(bi), Frequency(c), Ti(t))
+                v = m[:visibility][cell...] / (gain(a, fa) * conj(gain(b, fb)))
+                worst = max(worst, abs(out[:visibility][cell...] - v) / abs(v))
+            end
+            @test worst < 1.0e-6
+        end
+        @test_throws "is not in the geometry" CALc.GeometryWindow(sol.geom, shifted)
+    end
+
     @testset "calibrate! matches antennas by name" begin
-        @test_throws "must name its antennas" CALc.CalibrationSolution(_with_antennas(geom, String[]), sol.name, sol.components)
+        @test_throws "must name its antennas" CALc.CalibrationSolution(_with_antennas(geom, String[]), sol.components)
         strangers = _hand_solution(_with_antennas(geom, ["X1", "X2", "X3", "X4"]))
         @test_throws "shares no antenna" calibrate!(strangers, fresh())
         # A station the solution lacks: its cross baselines are flagged under
@@ -247,17 +271,6 @@ end
         @test_throws "is not in the solution, which covers" Gustavo._flag_unconstrained!(
             ms, win, renamed, Gustavo._solution_flag_sets(sol),
         )
-    end
-
-    @testset "post runs on each corrected Measurement Set" begin
-        out = calibrate(sol, ps; post = _halve_weights, apply_flags = false)
-        ref = calibrate(sol, ps; apply_flags = false)
-        @test all(parent(out[k][:weight]) == parent(ref[k][:weight]) ./ 2 for k in keys(ps))
-    end
-
-    @testset "post returns the Measurement Set it modified" begin
-        @test_throws "returned a different MeasurementSet" calibrate(sol, ps; post = deepcopy)
-        @test_throws "returned a Nothing" calibrate(sol, ps; post = m -> nothing)
     end
 
     @testset "leaves its input as it was" begin

@@ -66,16 +66,16 @@ end
 
 @testset "resolve_gauge maps antenna codes to indices" begin
     names = ["A1", "A2", "A3", "A4"]
-    @test resolve_gauge(PinAntenna("A2"), names).refs == [2]
-    @test resolve_gauge(PinAntenna(3), names).refs == [3]
-    @test resolve_gauge(PinAntenna(:A4), names).refs == [4]
+    @test Gustavo.resolve_gauge(PinAntenna("A2"), names).refs == [2]
+    @test Gustavo.resolve_gauge(PinAntenna(3), names).refs == [3]
+    @test Gustavo.resolve_gauge(PinAntenna(:A4), names).refs == [4]
     # Rank order is preserved, and codes and indices may be mixed.
-    @test resolve_gauge(PinAntenna(["A4", 1]), names).refs == [4, 1]
-    @test resolve_gauge(ZeroSumPhase(), names) === ZeroSumPhase()
+    @test Gustavo.resolve_gauge(PinAntenna(["A4", 1]), names).refs == [4, 1]
+    @test Gustavo.resolve_gauge(ZeroSumPhase(), names) === ZeroSumPhase()
     # A ranked list falls past the codes the table does not carry.
-    @test resolve_gauge(PinAntenna(["ZZ", "A3", "YY", "A1"]), names).refs == [3, 1]
-    @test_throws "none of the references [\"ZZ\", \"YY\"] is in antenna table" resolve_gauge(PinAntenna("ZZ", "YY"), names)
-    @test_throws "no references given" resolve_gauge(PinAntenna(String[]), names)
+    @test Gustavo.resolve_gauge(PinAntenna(["ZZ", "A3", "YY", "A1"]), names).refs == [3, 1]
+    @test_throws "none of the references [\"ZZ\", \"YY\"] is in antenna table" Gustavo.resolve_gauge(PinAntenna("ZZ", "YY"), names)
+    @test_throws "no references given" Gustavo.resolve_gauge(PinAntenna(String[]), names)
 end
 
 @testset "gauge_antenna_order and remap_gauge" begin
@@ -131,7 +131,7 @@ end
     )
     @test_throws "spans components with different gauges" CALg.gauge_anchor(g, mixed)
 
-    r = resolve_gauge(ByComponent((; rate = PinAntenna("A2")); default = PinAntenna("A1")), ["A1", "A2"])
+    r = Gustavo.resolve_gauge(ByComponent((; rate = PinAntenna("A2")); default = PinAntenna("A1")), ["A1", "A2"])
     @test r.choices.rate.refs == [2] && r.default.refs == [1]
 
     names = [(:rate,), (:adhoc, :scan), (:mbd,)]

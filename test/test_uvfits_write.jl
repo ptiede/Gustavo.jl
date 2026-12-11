@@ -11,6 +11,8 @@ using Dates: Date, DateTime
 import XRadio
 
 @isdefined(uvfits_fixture) || include("synthetic_uvfits.jl")
+# XRadio's FITS-IDI fixture writer, from its test directory.
+@isdefined(synthetic_fitsidi) || include(joinpath(pkgdir(XRadio), "test", "synthetic_fitsidi.jl"))
 
 # Light-seconds stored at Float32.
 const _UVW_RTOL = 1.0e-6
@@ -56,7 +58,7 @@ const _FITS_EXT = Base.get_extension(Gustavo, :GustavoFITSFilesExt)
 
 _scan(ps, name) = filter(ms -> only(XRadio.scans(ms)) == name, ps)
 _tmp(name = "out.uvfits") = joinpath(mktempdir(), name)
-_quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") write_uvfits(path, ps)
+_quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") (:warn, r"BUNIT") (:warn, r"BUNIT") write_uvfits(path, ps)
 
 @testset "write_uvfits" begin
     @testset "round trip of a UVFITS file" begin
@@ -106,32 +108,34 @@ _quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") write_uvf
         weights[3, 1, 1] = -0.0f0
         path, args = uvfits_fixture(; weights)
         out = write_uvfits(_tmp(), load_uvfits(path))
-        hdus = FITSFiles.fits(out)
+        hdus = FITSFiles.fits(out; access = :mapped, scale = false)
         cards = hdus[1].cards
         card(key) = only(c.value for c in cards if rstrip(string(c.key)) == key)
-        @test card("CTYPE3") == "STOKES"
+        @test card("NAXIS") == 7
+        @test [card("NAXIS$n") for n in 1:7] == [0, 3, 2, 1, 2, 1, 1]
+        @test card("GROUPS") === true
+        @test card("PCOUNT") == 7 && card("GCOUNT") == 11
+        @test [card("CTYPE$n") for n in 2:7] == ["COMPLEX", "STOKES", "FREQ", "IF", "RA", "DEC"]
         @test card("CRVAL3") == -1.0 && card("CDELT3") == -1.0
         @test strip(card("BUNIT")) == "JY"
         @test card("BITPIX") == -32
         # Reals are written with E exponents, which every FITS reader parses.
         @test any(c -> occursin(r"= +-?[0-9.]+E[+-]?[0-9]", repr(c)), cards)
         @test !any(c -> occursin(r"= +-?[0-9.]+D[+-]?[0-9]", repr(c)), cards)
-        lazy = getfield(hdus[1], :data)
-        groups = open(io -> _FITS_EXT.RandomGroups(cards, io, lazy.begpos), lazy.filnam)
-        data = _FITS_EXT._parameters(groups, cards)
-        sample(args...) = _FITS_EXT._sample(groups, args...)
+        cube = _FITS_EXT._visibility_cube(cards, hdus[1].data.data)
+        data = _FITS_EXT._parameters(hdus[1].data, cards)
         # Eleven records: the missing cell is not written.
-        @test groups.nrecords == 11
+        @test size(cube, 1) == 11
         # (time, baseline) order.
         bl = Int.(data.BASELINE)
         @test bl[1:3] == [258, 259, 515]
         @test data[Symbol("UU---SIN")] ≈ args.uvw[:, 1] rtol = _UVW_RTOL
         # On-disk STOKES order is RR, LL; record 1 is AA–BB at the first time,
         # whose LL weight in IF 2 is flagged.
-        @test sample(1, 3, 2, 1, 2) == -3.0f0
-        w = sample(3, 3, 2, 1, 1)
+        @test cube[1, 3, 2, 1, 2] == -3.0f0
+        w = cube[3, 3, 2, 1, 1]
         @test iszero(w) && signbit(w)
-        @test iszero(sample(3, 1, 2, 1, 1))
+        @test iszero(cube[3, 1, 2, 1, 1])
         # DATE is the Julian Date of the day's 0h UT and the fraction of that day.
         @test all(d -> isinteger(d - 0.5), data.DATE[:, 1])
         @test all(0 .<= data.DATE[:, 2] .< 1)
@@ -170,8 +174,8 @@ _quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") write_uvf
         _test_same_set(ms, back; same_keys = false, time_atol = 0.01)
         @test all(isnan, _layer(back[1], :visibility)[:, :, 1, 2])
         @test iszero(_layer(back[1], :visibility)[1, 1, 2, 1])
-        hdus = FITSFiles.fits(out)
-        @test getfield(hdus[1], :data).format.shape[3:4] == (8, 2)
+        hdus = FITSFiles.fits(out; access = :mapped, scale = false)
+        @test size(hdus[1].data.data)[4:5] == (8, 2)
 
         # Without an `earth_orientation`, GSTIA0 and DEGPDY come from RDATE.
         an = only(h for h in hdus if _FITS_EXT.card_value(h.cards, "EXTNAME") == "AIPS AN")
@@ -188,28 +192,28 @@ _quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") write_uvf
         @test st.earth_rot_rate ≈ 360.98564385930001 atol = 1.0e-5
     end
 
-    idi = joinpath(@__DIR__, "..", "testdata", "references", "chain_two_scans.idifits")
     @testset "round trip of a fitsidi2msv4 store" begin
-        if isfile(idi)
-            dest = joinpath(mktempdir(), "chain.ps.zarr")
-            Test.@test_logs (:warn,) (:warn,) match_mode = :any XRadio.fitsidi2msv4(
-                idi, dest; mode = "w", release_date = "2000-01-01"
-            )
-            ps = Gustavo.materialize(open(XRadio.ProcessingSet, dest))
-            for m in _scan(ps, "2")
-                m[:flag][:, :, 3, 4] .= true
-                m[:weight][:, :, 3, 4] .= 0
-            end
-            out = _tmp()
-            _quiet_write(out, ps)
-            back = load_uvfits(out)
-            _test_same_set(ps, back; same_keys = false, time_atol = 0.01)
-            for m in _scan(back, "2")
-                @test all(_layer(m, :flag)[:, :, 3, 4])
-                @test all(iszero, _layer(m, :weight)[:, :, 3, 4])
-            end
-        else
-            @test_skip isfile(idi)
+        idi = joinpath(mktempdir(), "two_scans.idifits")
+        synthetic_fitsidi(
+            idi; baselines = [(1, 2), (1, 3), (2, 3)],
+            scans = [(; source = 1, start = 0.0, ntime = 3), (; source = 1, start = 600.0, ntime = 2)],
+        )
+        dest = joinpath(mktempdir(), "two_scans.ps.zarr")
+        Test.@test_logs (:warn,) (:warn,) match_mode = :any XRadio.fitsidi2msv4(
+            idi, dest; mode = "w", release_date = "2000-01-01"
+        )
+        ps = Gustavo.materialize(open(XRadio.ProcessingSet, dest))
+        for m in _scan(ps, "2")
+            m[:flag][:, :, 3, 2] .= true
+            m[:weight][:, :, 3, 2] .= 0
+        end
+        out = _tmp()
+        _quiet_write(out, ps)
+        back = load_uvfits(out)
+        _test_same_set(ps, back; same_keys = false, time_atol = 0.01)
+        for m in _scan(back, "2")
+            @test all(_layer(m, :flag)[:, :, 3, 2])
+            @test all(iszero, _layer(m, :weight)[:, :, 3, 2])
         end
     end
 

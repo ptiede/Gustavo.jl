@@ -10,8 +10,7 @@ struct GroupProbe{F} <: Gustavo.AbstractSolver
     f::F
 end
 GroupProbe() = GroupProbe(group -> group)
-Gustavo.solution_name(::GroupProbe) = :probe
-Gustavo.solve(s::GroupProbe, ctx) = (; seen = each_group(s.f, ctx))
+Gustavo.solve(s::GroupProbe, ctx) = (; seen = Gustavo.each_group(s.f, ctx))
 
 _probe(solver, data; kw...) =
     fit(solver, data; kw...).info.seen
@@ -54,11 +53,11 @@ _probe(solver, data; kw...) =
     end
 
     @testset "progress and timing" begin
-        events = Tuple{Symbol, Int, Int}[]
-        cb = (stage, done, total) -> push!(events, (stage, done, total))
+        events = Tuple{Int, Int}[]
+        cb = (done, total) -> push!(events, (done, total))
         sol = fit(GroupProbe(), ps; exec = ExecutionConfig(progress = cb))
-        @test events[1] == (:probe, 0, 3)
-        @test sort([e[2] for e in events[2:end]]) == 1:3
+        @test events[1] == (0, 3)
+        @test sort([e[1] for e in events[2:end]]) == 1:3
         timing = sol.info.timing
         @test length(timing[:decode]) == 3 && all(>=(0), timing[:decode])
         @test sol.info.nscan == 3

@@ -28,6 +28,10 @@ data, and the station solve's are fields of
 [`FringeClosure`](@ref Gustavo.FringeClosure), fit on the search's detections. Phase sense,
 parameter signs and units are fixed in [Conventions](@ref conventions).
 
+The diagnostics on this page, such as [`fringe_snr_table`](@ref) and
+[`fringe_search_map`](@ref), are exported from `Gustavo.Fring`; a script that
+calls them starts with `using Gustavo, Gustavo.Fring`.
+
 ## Matched filter
 
 Write the visibility measured on one baseline, for one correlation product, at
@@ -84,9 +88,7 @@ finite, and its weight is finite and positive. Flags and weights are
 independent, so clearing a flag restores a sample at the weight it already
 carried.
 
-[`baseline_fringe_search`](@ref) performs this search for one block, given a
-`DimStack` over `(Frequency, Ti)` with `:vis`, `:weights` and `:flags` layers.
-`fit(FringeSearch(...), ps)` applies it to every cross baseline and feed pair of a
+`fit(FringeSearch(...), ps)` performs this search on every cross baseline and feed pair of a
 scan group, joining each baseline's spectral windows into one plane so the
 delay search spans them all; autocorrelations are excluded. Each search returns a [`Detection`](@ref),
 holding ``\hat\tau``, ``\hat{\dot r}``, ``\hat\varphi``, ``\hat A``, a
@@ -142,11 +144,14 @@ response onto a grid of spacing
 so ``P`` is the number of grid cells laid across the main lobe. Padding adds no
 information; it evaluates an existing response more finely.
 
-Zero padding does not remove scalloping, so the grid cell is not reported. The
-FFT peak is used as a starting point, and ``|D|`` is maximized off the grid by
-per-axis parabolic steps (`_polish_peak_exact!`), the sum being evaluated
-directly at each trial. The amplitude and phase are read from that exact
-value,
+Zero padding does not remove scalloping, so the grid cell is not reported.
+Maximized over amplitude and phase, the single-baseline model's log-likelihood
+is ``|D(\tau, \dot r)|^2 / 2\sum w``, so the FFT grid is that likelihood
+sampled on a lattice. The search takes the in-window grid maximum as a
+starting point and maximizes ``|D|^2`` off the grid by Newton's method
+(`_mle`), with the gradient and Hessian of the sum evaluated exactly at each
+step, each step held within one grid cell and accepted only if it raises
+``|D|``. The amplitude and phase are read from the exact value at the maximum,
 
 ```math
 D_\mathrm{ref} = \sum w V \exp\!\big(-2\pi i[\hat\tau(f - f_0) + \hat{\dot r}(t - t_0)]\big),
@@ -158,8 +163,7 @@ referred directly to ``(f_0, t_0)``, so no grid-origin rotation enters the
 result.
 
 ``P`` therefore controls which local maximum the refinement starts in, not the
-precision with which that maximum is then located. Setting
-`quad_interp = false` disables the refinement and reports the grid cell itself.
+precision with which that maximum is then located.
 
 ### Multi-band aliasing
 
@@ -211,10 +215,13 @@ exceeds ``P = 4`` by one to three percentage points. At ``P = 1``
 identification fails at all signal-to-noise ratios, the failure being geometric
 rather than statistical. See [`_resolve_oversample`](@ref).
 
-The cost is ``O(P^2)``, the grid being ``PN \times PM``, so ``P = 8`` is about
-sixteen times the work of ``P = 2``. An explicit positive integer overrides
-`:auto`. Since `:auto` is a function of the frequency axis alone, replaying a
-recorded [`FringeSearch`](@ref) on the same data reproduces the same grid.
+The time axis is padded by its own factor, read the same way from its own
+sparsity, so contiguous integrations get ``P = 2`` whatever the frequency axis
+needs. Injected fringes on gapped time axes follow the same thresholds:
+``P = 2`` holds to a sparsity of 1.25, and at sparsity 2 ``P = 4`` is needed and
+``P = 8`` adds nothing. An explicit positive integer overrides `:auto` on both
+axes. Since `:auto` is a function of the axes alone, replaying a recorded
+[`FringeSearch`](@ref) on the same data reproduces the same grid.
 
 The `delay_window` and `rate_window` restrict where the peak is sought. They do
 not reduce the cost of the FFT, which spans the whole plane in either case;
@@ -246,36 +253,37 @@ The second stage's transform is periodic with ambiguity
 can be comparable to ``\mathcal{A}``, so the correct cycle cannot be chosen by
 rounding to the SBD estimate. Every candidate
 ``\tau = \mathrm{mbd} + k\mathcal{A}`` lying within about 1.5 SBD bins of the
-SBD estimate and inside the delay window is instead evaluated on the exact
-filter, and the largest is retained. The exact filter responds to the in-band
-slope, which is the quantity that distinguishes the candidates. The selected
-candidate is then refined as on the full-grid path.
+SBD estimate and inside the delay window is instead a starting point for the
+same maximum-likelihood step as on the full-grid path, and the candidate whose
+maximum is highest is retained. The exact filter responds to the in-band
+slope, which is the quantity that distinguishes the candidates.
 
 `algorithm = :auto` (the default) selects `HierarchicalMBD` when the common
 grid would exceed four times the occupied channel count, on a sorted,
 non-degenerate axis, and `FullGrid` otherwise. Contiguous data takes the full
-grid; sparse layouts take the hierarchical path. `HierarchicalMBD` reverts to
-the full grid where the band geometry cannot support the factorization, in
-particular on an axis with fewer than two bands. Both paths use the same noise
+grid; sparse layouts take the hierarchical path, and `:auto` runs the full grid
+where the band geometry cannot support the factorization, in particular on an
+axis with fewer than two bands. An explicit `HierarchicalMBD()` throws there
+instead. Both paths use the same noise
 and detection statistics, so their detections are directly comparable.
 
 ### Per-window readout
 
-`FringeSearch(; readout = PerSpectralWindow())` also measures each spectral
-window ``s`` at the joint peak ``(\hat\tau, \hat{\dot r})``. The plane is
-collapsed in time once at the joint rate,
+A search of a scan with two or more spectral windows also measures each
+window ``s`` at the joint peak ``(\hat\tau, \hat{\dot r})``. Each window's
+delay ``\tau_s`` maximizes its own matched filter at the joint rate,
 
 ```math
-S(f) = \sum_t w(f,t)\, V(f,t)\, \exp\!\big(-2\pi i \hat{\dot r}(t - t_0)\big),
+|D_s(\tau)| = \Big|\sum_{f \in s} \sum_t w V \exp\!\big(-2\pi i[\tau(f - f_s) + \hat{\dot r}(t - t_0)]\big)\Big|,
 ```
 
-and each window's delay ``\tau_s`` maximizes
-``|D_s(\tau)| = |\sum_{f \in s} S(f) \exp(-2\pi i \tau (f - f_s))|`` by the same
-parabolic polish as the joint peak, started at ``\hat\tau`` and confined to
-about one resolution element ``1/B_s`` of the window. The window's phase is
+by the same Newton step as the joint peak with the rate held fixed, started at
+``\hat\tau`` with steps of at most one resolution element ``1/B_s`` of the
+window. The window's phase is
 ``\arg D_s(\tau_s)``, referred to its mean frequency ``f_s`` and the epoch
 ``t_0``; its amplitude and SNR are ``|D_s|/\sum w`` and
-``|D_s|/\sqrt{\sum w}``, with the sums over the window's samples.
+``|D_s|/\sqrt{\sum w}``, with the sums over the window's samples. A
+single-channel window has no delay, only a phase, amplitude and SNR.
 
 The joint detection is not changed, so every window shares its rate and
 `pfa`. When the windows are aligned, the joint matched filter is the coherent
@@ -601,11 +609,12 @@ is recorded and is not used as a threshold.
 
 ### [Phase per frequency segment](@id fringe-window-phase)
 
-A component split in frequency (`PerSpectralWindow`, `FreqGroups`) takes each
-detection in the segment its searched channels fall in, so each segment is
-searched on its own, for example by grouping each scan's spectral windows
-apart. A detection whose channels span several segments of a component is an
-error. A `Delay` or `Rate` so split gives each segment its own columns. A
+When a delay or phase component is split in frequency (`PerSpectralWindow`,
+`FreqGroups`), the closure reads each detection's delays and phases per
+spectral window, from the [per-window readout](@ref "Per-window readout"), and
+places each in the segment its window's channels fall in; a search of one
+window is placed whole. Channels spanning several segments of a component
+are an error. A `Delay` or `Rate` so split gives each segment its own columns. A
 `ConstantTerm` phase is fit only so split: one across the band is rejected,
 since the source phase absorbs it.
 
@@ -694,11 +703,11 @@ delays; the closure sets each station's window delays to sum to zero over the
 windows (rule 2 of [Gauge freedom](@ref)), so the band-wide delay carries it,
 and its change from scan to scan is the measurement.
 
-A search across the whole band with a [per-window readout](@ref "Per-window
-readout") gives the same rows without searching each window on its own:
+A search across the whole band gives the same rows from its [per-window
+readout](@ref "Per-window readout") without searching each window on its own:
 
 ```julia
-dets = fit(FringeSearch(; readout = PerSpectralWindow()), ps)
+dets = fit(FringeSearch(), ps)
 sol = fit(FringeClosure(; model, gauge = PinAntenna("A1", "A2")), dets)
 ```
 
@@ -861,7 +870,7 @@ prior's interpolation of its neighbors, and so counts as calibrated.
 Hyperparameters given as densities are estimated per station and feed node by
 MAP-EM: the E-step is the Gaussian posterior of the station values, the M-step
 maximizes each chain's expected log prior plus its hyperprior. The estimates
-are in `sol.info.priors`.
+are in `sol.info.priors`, one array over `(AntennaName, FeedNode)` per component.
 
 [`OutlierMixture`](@ref Gustavo.Fring.OutlierMixture) replaces the robust
 loss with a model of the detections: each is explained by the station values,
@@ -942,8 +951,11 @@ m = fringe_search_map(fr, g; baseline = ("AA", "LM"), feeds = (1, 1))
 plot_fringe_search(m)
 ```
 
-[`baseline_fringe_map`](@ref) computes the same surface from a single
-visibility plane.
+`fringe_search_map(FringeSearch(...), g; baseline, feeds)` draws the surface
+without a prior search: it gathers and searches that one cell only, and its
+`pfa` is over that one search's cells rather than the scan's family. Either
+form also takes a single `MeasurementSet` of one scan in place of the scan
+group; with detections, it must hold every spectral window their search did.
 
 [`coherence_report`](@ref) measures how much amplitude coherent averaging
 loses, η = |Σ w·V| / Σ(w·|V|), against time-averaging interval and

@@ -9,11 +9,6 @@
 DimensionalData.@dim FreqGroup "Frequency group"
 DimensionalData.@dim Triangle "Antenna triangle"
 
-function _fringe_info(sol::CalibrationSolution)
-    sol.name === :fringe || throw(ArgumentError("the solution is not a fringe solution; it holds $(repr(sol.name))"))
-    return sol.info
-end
-
 _scan_dim(names) = Scan(DimensionalData.Lookups.Categorical(collect(String, names); order = DimensionalData.Lookups.Unordered()))
 
 """
@@ -91,27 +86,32 @@ reads back as 0, indistinguishable from a solved zero. Mask it with
 [`fringe_antenna_flags`](@ref).
 """
 function fringe_antenna_solutions(sol::CalibrationSolution)
-    _fringe_info(sol)
     groups = Calibration._applied(sol).groups
-    length(groups) == 1 || error(
-        "fringe_antenna_solutions: the fringe components differ across antennas; decode each " *
-            "antenna set's components from their `params` instead"
+    length(groups) == 1 || throw(
+        ArgumentError(
+            "fringe_antenna_solutions: the fringe components differ across antennas; decode each " *
+                "antenna set's components from their `params` instead"
+        )
     )
     (; model, layout, θ) = only(groups)
     nant = layout.nant
     comps = filter(c -> c[2] !== :phase, fringe_stage_components(model, layout))
-    all(c -> c[1].shape.Frequency == 1, comps) || error(
-        "fringe_antenna_solutions: a delay or rate component takes a value per frequency " *
-            "segment; decode it from its `params` instead"
+    all(c -> c[1].shape.Frequency == 1, comps) || throw(
+        ArgumentError(
+            "fringe_antenna_solutions: a delay or rate component takes a value per frequency " *
+                "segment; decode it from its `params` instead"
+        )
     )
     refplan = _perscan_delay_plan(model, layout)
-    refplan === nothing &&
-        error("fringe_antenna_solutions: model has no per-scan (feed-common) delay component")
+    isnothing(refplan) &&
+        throw(ArgumentError("fringe_antenna_solutions: model has no per-scan (feed-common) delay component"))
     nscan = refplan.shape.Ti                                # PerScan ⇒ ntseg == #scan groups
     names = sol.geom.scan_names
-    length(names) == nscan || error(
-        "fringe_antenna_solutions: the solution's geometry names $(length(names)) scans for " *
-            "$nscan scan segments"
+    length(names) == nscan || throw(
+        DimensionMismatch(
+            "fringe_antenna_solutions: the solution's geometry names $(length(names)) scans for " *
+                "$nscan scan segments"
+        )
     )
     # First time index landing in each scan segment — used to look up every plan's
     # own segment id for this scan (a `GlobalTime` inter-feed plan maps them all to 1, a
@@ -151,7 +151,7 @@ every product with a flagged (station, feed) on either side in that scan and
 window (`apply_flags = true`).
 """
 function fringe_antenna_flags(sol::CalibrationSolution)
-    info = _fringe_info(sol)
+    info = sol.info
     d = (_scan_dim(sol.geom.scan_names), _antenna_dim(sol.geom.antennas), Feed(1:sol.geom.nfeed))
     flags = fill(false, d)
     for i in eachindex(info.flagged_ant, info.flagged_feed, info.flagged_scan)
@@ -243,8 +243,7 @@ after = baseline_spectra(average(calibrate(fr, g; flag_bad = false, apply_flags 
 series(angle.(after.visibility[Ti = 1, FeedPair = At((1, 1))]))
 ```
 """
-baseline_spectra(ms::XRadio.MeasurementSet) =
-    baseline_spectra(XRadio.ProcessingSet(OrderedDict{Symbol, XRadio.MeasurementSet}(:ms => ms)))
+baseline_spectra(ms::XRadio.MeasurementSet) = baseline_spectra(_one_member(ms))
 
 function baseline_spectra(ps::XRadio.ProcessingSet)
     isempty(ps) && throw(ArgumentError("the processing set holds no Measurement Sets"))
@@ -437,24 +436,32 @@ end
 
 """
     fringe_search_map(det, group; baseline = nothing, feeds = nothing) -> FringeSearchMap
+    fringe_search_map(search::FringeSearch, group; baseline, feeds) -> FringeSearchMap
 
-The delay–rate search surface of one cross baseline of `group`, the scan
-(`groupby(ps, ByScan())`) whose search gave `det`, one detection stack of
-`fit(FringeSearch(...), ps)`: the search `det` records, with the same
-[`FringeSearch`](@ref) options, keeping the whole windowed matched-filter plane
-in SNR units instead of only its peak. A real fringe is a single sharp peak far
-above the sidelobes (`pfa ≪ 1`); a false fringe barely clears them.
+The delay–rate search surface of one cross baseline of `group`, one scan: a
+`ProcessingSet` of its spectral windows (`groupby(ps, ByScan())`) or a single
+`MeasurementSet`. It is the matched-filter plane in SNR units over the
+search windows, beside the refined peak. A real fringe is a single sharp peak
+far above the sidelobes (`pfa ≪ 1`); a false fringe barely clears them.
 
 - `baseline` — a station-name pair such as `("A1", "A3")`, in either order.
 - `feeds` — a feed-index pair such as `(1, 1)`.
 
-Either one left out is the scan's strongest cell in `det` that matches the
-other. The map's `pfa` is over the scan's search family, as `det` records it,
-so it compares with `det.pfa` and `Stationization.pfa_max`. The detection
-phase is referenced to the scan's mean time.
+From detections, `det` is one detection stack of `fit(FringeSearch(...), ps)`,
+the search of `group`'s scan: the map reruns that search with the same
+[`FringeSearch`](@ref) options. Either keyword left out is the scan's strongest
+cell in `det` that matches the other. The map's `pfa` is over the scan's search
+family, as `det` records it, so it compares with `det.pfa` and
+`Stationization.pfa_max`. It reproduces the recorded detection only for the
+data that was searched: pass the group with the same spectral windows, flags,
+weights and corrections.
 
-The map reproduces the recorded detection only for the data that was searched:
-pass the group with the same flags, weights and corrections.
+From a `FringeSearch`, no prior search is needed: the named cell alone is
+gathered and searched, and both keywords are required. The map's `pfa` is over
+that one search's cells, so it is no larger than a scan search would record
+for the same peak.
+
+The detection phase is referenced to the scan's mean time.
 """
 function fringe_search_map(
         det::AbstractDimStack, group::XRadio.ProcessingSet; baseline = nothing, feeds = nothing,
@@ -462,17 +469,40 @@ function fringe_search_map(
     meta = DimensionalData.metadata(det)
     scan = _group_scan(group)
     scan == meta.scan || throw(ArgumentError("the detections are of scan $(meta.scan), the group of scan $scan"))
+    DataGeometry(group).channel_freqs == meta.geom.channel_freqs || throw(
+        ArgumentError(
+            "the group's channels are not the $(length(meta.geom.channel_freqs)) the detections of scan " *
+                "$scan searched; pass every spectral window the search was given",
+        ),
+    )
     baseline, feeds = _strongest_cell(det, baseline, feeds)
-    gc = _GroupCells(group, meta.geom)
+    return _cell_map(meta.search, group, meta.geom, meta.ncells, baseline, feeds)
+end
+
+function fringe_search_map(search::FringeSearch, group::XRadio.ProcessingSet; baseline, feeds)
+    geom = DataGeometry(group)
+    return _cell_map(search, group, geom, nothing, baseline, feeds)
+end
+
+fringe_search_map(det::AbstractDimStack, ms::XRadio.MeasurementSet; kwargs...) =
+    fringe_search_map(det, _one_member(ms); kwargs...)
+fringe_search_map(search::FringeSearch, ms::XRadio.MeasurementSet; kwargs...) =
+    fringe_search_map(search, _one_member(ms); kwargs...)
+
+# The map of the cell `(baseline, feeds)` of `group`, `pfa` over `ncells`
+# trials (`nothing`: that one search's cells).
+function _cell_map(search::FringeSearch, group, geom::DataGeometry, ncells, baseline, feeds)
+    scan = _group_scan(group)
+    gc = GroupCells(group, geom)
     j = findfirst(p -> p == baseline || p == reverse(baseline), gc.antenna_pairs)
     isnothing(j) && throw(
         ArgumentError("$(baseline) is not a cross baseline of scan $scan; it holds $(join(gc.antenna_pairs, ", "))")
     )
     q = findfirst(==(feeds), gc.feeds)
     isnothing(q) && throw(ArgumentError("scan $scan holds no feed pair $(feeds); it holds $(join(gc.feeds, ", "))"))
-    ws = FringeWorkspace(eltype(first(first(gc.layers))))
-    X, Wm = _gather_cell!(ws, gc, j, q)
-    m = _fringe_map(X, Wm, gc.freqs, gc.times, meta.geom.f0, meta.epoch, meta.search, ws, meta.ncells)
+    X, Wm = _gather_cell!(_plane_buffers(gc)..., gc, j, q)
+    lik = FringeLikelihood(X, Wm, gc.freqs, gc.times, geom.f0, sum(gc.times) / length(gc.times))
+    m = _fringe_map(lik, search, something(ncells, _search_cells(gc.freqs, gc.times, search)))
     refdims = (
         _scan_dim([scan]), _antenna_pair_dim([gc.antenna_pairs[j]]),
         FeedPair(DimensionalData.Lookups.Categorical([gc.feeds[q]]; order = DimensionalData.Lookups.Unordered())),

@@ -26,6 +26,13 @@ const CAL = Gustavo.Calibration
         t0 = 0.0, f0 = 3.5e9,
     )
 
+    twin = CAL.DataGeometry(;
+        nfeed = 2, times = copy(geom.times), scan_of_time = copy(geom.scan_of_time),
+        channel_freqs = copy(geom.channel_freqs), spw_of_chan = copy(geom.spw_of_chan), t0 = 0.0, f0 = 3.5e9,
+    )
+    @test twin == geom && hash(twin) == hash(geom)
+    @test CAL.DataGeometry(; nfeed = 1, times = geom.times, channel_freqs = geom.channel_freqs) != geom
+
     @test CAL.time_segment_ids(CAL.GlobalTime(), geom) == (fill(1, 5), 1)
     @test CAL.time_segment_ids(CAL.PerIntegration(), geom) == (collect(1:5), 5)
     @test CAL.time_segment_ids(CAL.PerScan(), geom) == ([1, 1, 1, 2, 2], 2)
@@ -355,16 +362,13 @@ end
     # A term names its parameters and shapes them; the count is derived, so it
     # cannot disagree with the names.
     @test CAL.param_shapes(CAL.Delay(), 7) == (delay = (),)
-    @test CAL.param_shapes(CAL.PolynomialFreq(3), 7) == (coeffs = (3,),)
+    @test CAL.param_shapes(CAL.Polynomial{Frequency}(3), 7) == (coeffs = (3,),)
 
-    # One `Polynomial` term; the axis it reads is a type parameter, and the
-    # convenience constructors are functions returning it.
-    @test CAL.PolynomialFreq(3) isa CAL.Polynomial{Frequency}
-    @test CAL.PolynomialTime(3) isa CAL.Polynomial{Ti}
-    @test CAL.term_axes(CAL.PolynomialFreq(3)) == (Frequency,)
-    @test CAL.term_axes(CAL.PolynomialTime(3)) == (Ti,)
+    # The axis a `Polynomial` reads is a type parameter.
+    @test CAL.term_axes(CAL.Polynomial{Frequency}(3)) == (Frequency,)
+    @test CAL.term_axes(CAL.Polynomial{Ti}(3)) == (Ti,)
 
-    @test_throws ArgumentError CAL.PolynomialFreq(0)
+    @test_throws ArgumentError CAL.Polynomial{Frequency}(0)
     @test_throws "axis must be one of" CAL.Polynomial{Gustavo.AntennaName}(2)
 
     # A term is handed the axes it declares, under the dimension names, and a
@@ -378,8 +382,8 @@ end
     @test CAL.nparams_per_block(CAL.ConstantTerm(), 7) == 1
     @test CAL.nparams_per_block(CAL.Delay(), 7) == 1
     @test CAL.nparams_per_block(CAL.Rate(), 7) == 1
-    @test CAL.nparams_per_block(CAL.PolynomialFreq(3), 7) == 3
-    @test CAL.nparams_per_block(CAL.PolynomialTime(2), 7) == 2
+    @test CAL.nparams_per_block(CAL.Polynomial{Frequency}(3), 7) == 3
+    @test CAL.nparams_per_block(CAL.Polynomial{Ti}(2), 7) == 2
 
     # scalar term_eval primitives: a term sees its own named parameters and the
     # coordinates `term_axes` declares, under those names.
@@ -388,16 +392,16 @@ end
     @test CAL.term_eval(CAL.Rate(), (rate = 0.3,), (Ti = 5.0,)) ≈ 2π * 0.3 * 5.0
     @test CAL.term_eval(CAL.Dispersion(), (dtec = 0.3,), (Frequency = 4.0,)) ≈ 0.3 * 4.0
     @test CAL.term_eval(
-        CAL.PolynomialFreq(3), (coeffs = [0.3, 1.5, -0.7],), (Frequency = 2.0,)
+        CAL.Polynomial{Frequency}(3), (coeffs = [0.3, 1.5, -0.7],), (Frequency = 2.0,)
     ) ≈ 0.3 * 2 + 1.5 * 4 + (-0.7) * 8
     @test CAL.term_eval(
-        CAL.PolynomialTime(3), (coeffs = [0.3, 1.5, -0.7],), (Ti = 2.0,)
+        CAL.Polynomial{Ti}(3), (coeffs = [0.3, 1.5, -0.7],), (Ti = 2.0,)
     ) ≈ 0.3 * 2 + 1.5 * 4 + (-0.7) * 8
 
     # The named parameters of a block are addressed over the block's own view.
     θ = [0.0, 0.3, 1.5, -0.7]
     @test CAL._block_params(CAL.param_shapes(CAL.Delay(), 1), view(θ, 2:2)) == (delay = 0.3,)
-    @test CAL._block_params(CAL.param_shapes(CAL.PolynomialFreq(2), 1), view(θ, 3:4)).coeffs ==
+    @test CAL._block_params(CAL.param_shapes(CAL.Polynomial{Frequency}(2), 1), view(θ, 3:4)).coeffs ==
         [1.5, -0.7]
     # Declaration order, and each name gets exactly the size it declared.
     shapes = (a = (), b = (2,), c = ())
@@ -438,8 +442,8 @@ end
     # Types whose public constructor is not `TypeName(fields...)` print their
     # public form; parameterized fields print pasteable values.
     for (x, want) in (
-            (CAL.PolynomialFreq(2), "PolynomialFreq(2)"),
-            (CAL.PolynomialTime(3), "PolynomialTime(3)"),
+            (CAL.Polynomial{Frequency}(2), "Polynomial{Frequency}(2)"),
+            (CAL.Polynomial{Ti}(3), "Polynomial{Ti}(3)"),
             (CAL.TimeBlocks(1.5), "TimeBlocks(1.5)"),
             (CAL.ChannelBlocks(4), "ChannelBlocks(4)"),
             (CAL.SingleFeed(2), "SingleFeed(2)"),
@@ -563,7 +567,7 @@ end
     model = CAL.GainModel(
         phase = (
             atmos = CAL.GainComponent(CAL.ConstantTerm(); Ti = CAL.PerScan(), Frequency = CAL.GlobalFrequency(), Feed = CAL.PerFeed()),
-            bp = CAL.GainComponent(CAL.PolynomialFreq(2); Ti = CAL.GlobalTime(), Frequency = CAL.ChannelBlocks(2), Feed = CAL.SharedFeeds()),
+            bp = CAL.GainComponent(CAL.Polynomial{Frequency}(2); Ti = CAL.GlobalTime(), Frequency = CAL.ChannelBlocks(2), Feed = CAL.SharedFeeds()),
             rl = CAL.GainComponent(CAL.ConstantTerm(); Ti = CAL.GlobalTime(), Frequency = CAL.GlobalFrequency(), Feed = CAL.SingleFeed(2)),
         ),
         logamp = (
@@ -575,13 +579,18 @@ end
     sol = CAL.CalibrationSolution(model, layout, geom, θ, (;))
 
     # One component per model entry, in model order, each labeled by its path.
-    @test sol.name === :solution && sol.spec == "" && sol.info == (;)
+    @test sol.info == (;)
     @test [c.path for c in sol.components] == [(:phase, :atmos), (:phase, :bp), (:phase, :rl), (:logamp, :amp)]
     @test length(sol) == 4 && collect(sol) == sol.components
     @test haskey(sol, :phase) && haskey(sol, :logamp, :amp) && !haskey(sol, :other) && !haskey(sol, :phase, :nope)
-    # The θ form records `info`, `name` and `spec` as given.
-    noted = CAL.CalibrationSolution(model, layout, geom, θ, (; note = 1); name = :fringe, spec = "S")
-    @test noted.info == (; note = 1) && noted.name === :fringe && noted.spec == "S"
+    # The θ form records `info` as given.
+    noted = CAL.CalibrationSolution(model, layout, geom, θ, (; note = 1))
+    @test noted.info == (; note = 1)
+    # Equality compares geometry, components and info.
+    @test CAL.CalibrationSolution(model, layout, geom, copy(θ)) == sol
+    @test hash(CAL.CalibrationSolution(model, layout, geom, copy(θ))) == hash(sol)
+    @test noted != sol
+    @test CAL.CalibrationSolution(model, layout, geom, θ .+ 1) != sol
     c = first(sol.components)
     @test c isa CAL.ComponentFit
     @test c.component == model.phase.atmos
@@ -621,7 +630,7 @@ end
     # Selections are solutions: by path prefix, or by any predicate.
     @test sol[:phase] isa CAL.CalibrationSolution
     @test length(sol[:phase]) == 3
-    @test sol[:phase].name === sol.name && sol[:phase].info == sol.info
+    @test sol[:phase].info == sol.info
     @test [c.path for c in filter(c -> c.component.Feed isa CAL.SharedFeeds, sol)] == [(:phase, :bp), (:logamp, :amp)]
     @test_throws "holds no component under phase.nope" sol[:phase, :nope]
     @test_throws "holds no component under other; it holds phase.atmos, phase.bp, phase.rl, logamp.amp" sol[:other]
@@ -633,7 +642,7 @@ end
 
     # An empty selection is a solution, but applying it is refused.
     none = filter(_ -> false, sol)
-    @test isempty(none.components) && none.name === sol.name
+    @test isempty(none.components) && none.geom == sol.geom
     @test_throws "holds no components" gains(none)
 
     # A nested subtree (`sbd.delay` / `sbd.constant`) keeps its path.
@@ -663,13 +672,13 @@ end
     model2 = CAL.GainModel(phase = (atmos = atmos2,))
     layout2 = CAL.plan_parameters(model2, nant, geom)
     θ2 = fill(-1.0, layout2.nθ)
-    bpsol = CAL.CalibrationSolution(model, layout, geom, θ; name = :bandpass)
-    frsol = CAL.CalibrationSolution(model2, layout2, geom, θ2; name = :fringe)
+    bpsol = CAL.CalibrationSolution(model, layout, geom, θ)
+    frsol = CAL.CalibrationSolution(model2, layout2, geom, θ2)
     @test vec(parent(only(bpsol[:phase, :atmos].components).params)) == θ[rng[1]]
     @test all(==(-1.0), only(frsol[:phase, :atmos].components).params)
     @test parent(gains(bpsol)) ≈ parent(gains(bpsol[:phase])) .* parent(gains(bpsol[:logamp]))
     @test_throws "components repeat: phase.atmos" CAL.CalibrationSolution(
-        geom, :joint, vcat(bpsol.components, frsol.components),
+        geom, vcat(bpsol.components, frsol.components),
     )
 
     # A path starts at :phase or :logamp; a geometry must name its stations.
@@ -1000,17 +1009,17 @@ end
         c = only(solv[:phase, :bandpass].components)
         d = dims(c.params)
         relabeled = CAL.ComponentFit(c.path, c.component, DimArray(parent(c.params), (d[1:3]..., Ti([9.0]), d[5])))
-        @test_throws "Ti axis is [9.0]" gains(CAL.CalibrationSolution(geom, :solution, [relabeled]))
+        @test_throws "Ti axis is [9.0]" gains(CAL.CalibrationSolution(geom, [relabeled]))
         other_antennas = CAL.ComponentFit(c.path, c.component, DimArray(parent(c.params), (d[1:4]..., Gustavo.AntennaName(["A", "B", "Z"]))))
-        @test_throws "antenna `Z` is not among" gains(CAL.CalibrationSolution(geom, :solution, [other_antennas]))
+        @test_throws "antenna `Z` is not among" gains(CAL.CalibrationSolution(geom, [other_antennas]))
         short = CAL.ComponentFit(c.path, c.component, c.params[Ti(1:1), Gustavo.Frequency(1:2)])
-        @test_throws DimensionMismatch gains(CAL.CalibrationSolution(geom, :solution, [short]))
+        @test_throws DimensionMismatch gains(CAL.CalibrationSolution(geom, [short]))
     end
 
     @testset "a component over some antennas leaves the others at unit gain" begin
         c = only(solv[:phase, :delay].components)
         sub = CAL.ComponentFit(c.path, c.component, c.params[Gustavo.AntennaName(At(["A", "C"]))])
-        g = parent(gains(CAL.CalibrationSolution(geom, :solution, [sub])))
+        g = parent(gains(CAL.CalibrationSolution(geom, [sub])))
         full = parent(gains(solv[:phase, :delay]))
         @test all(==(1), g[:, :, 2, :])
         @test g[:, :, [1, 3], :] == full[:, :, [1, 3], :]

@@ -4,6 +4,7 @@
 # gives the same answer as MSv4's `(Polarization, Frequency, BaselineID, Ti)`.
 
 @isdefined(_build_fringe_ps) || include("synthetic_ps.jl")
+@isdefined(search_plane) || include("plane_search.jl")
 
 @testset "fits are independent of the layers' axis order" begin
     CAL = Gustavo.Calibration
@@ -28,7 +29,7 @@
     ps, _ = _build_fringe_ps(nspw = 4, noise = 0.05, ref_freq = 3.0e9, spw_sep = 2.0e9)
     geom = CAL.DataGeometry(ps)
     θ(sol) = vcat((vec(parent(c.params)) for c in sol.components)...)
-    ref_search = FP.search_scan(ps, geom, FP.FringeSearch())
+    ref_search = scan_search(ps, geom)
     @test any(parent(ref_search[:valid]))
 
     @testset "$variant" for (variant, other) in (
@@ -38,7 +39,7 @@
             "members reversed" => relaid(ps, identity; order = reverse),
         )
         @testset "search_scan" begin
-            b = FP.search_scan(other, geom, FP.FringeSearch())
+            b = scan_search(other, geom)
             @test all(k -> isequal(parent(ref_search[k]), parent(b[k])), keys(ref_search))
         end
 
@@ -49,7 +50,6 @@
             )
             a = _fit_one(spec, ps)
             b = _fit_one(spec, other)
-            @test a.name === b.name
             @test maximum(abs, θ(a)) > 0
             @test isequal(θ(a), θ(b))
         end

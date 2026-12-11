@@ -9,8 +9,8 @@ data; per-fit options, the gauge included, live on the specification. Two runs d
 problem. Each scheduler is used exactly as configured, so the task count you
 set is the concurrency you get.
 
-- `progress` — `(stage, done, total)` callback per completed scan of each
-  pass.
+- `progress` — `(done, total)` callback per completed scan of each pass; a
+  pass starts with `done == 0`.
 - `outer_executor` — the across-scan scheduler, and thus how many scan
   groups are resident at once: `SerialScheduler()` by default; any other
   OhMyThreads `Scheduler` runs its task count of groups concurrently
@@ -48,7 +48,7 @@ inner_executor(x::ExecutionConfig) = x.inner_executor
     ProgressLogger(; min_interval = 5.0, io = stdout)
 
 A ready-made [`ExecutionConfig`](@ref) `progress` callback: prints each pass's
-`(stage, done, total)` progress, throttled to at most one line every
+`(done, total)` progress, throttled to at most one line every
 `min_interval` seconds, with an ETA extrapolated from the pass's mean
 completion rate so far. A pass's start (`done == 0`) and finish
 (`done == total`) always print, regardless of the throttle. Stateful — build
@@ -60,18 +60,17 @@ concurrent runs mixes their timers.
 mutable struct ProgressLogger{IOT}
     min_interval::Float64
     io::IOT
-    stage::Symbol
     t_start::Float64
     t_last::Float64
 end
 ProgressLogger(; min_interval::Real = 5.0, io = stdout) =
-    ProgressLogger(Float64(min_interval), io, :nothing, 0.0, 0.0)
+    ProgressLogger(Float64(min_interval), io, 0.0, 0.0)
 
-function (p::ProgressLogger)(stage::Symbol, done::Integer, total::Integer)
+function (p::ProgressLogger)(done::Integer, total::Integer)
     t = time()
-    if stage !== p.stage || done == 0
-        p.stage, p.t_start, p.t_last = stage, t, t
-        println(p.io, "[$stage] starting ($total scan group$(total == 1 ? "" : "s"))")
+    if done == 0
+        p.t_start, p.t_last = t, t
+        println(p.io, "starting ($total scan group$(total == 1 ? "" : "s"))")
         flush(p.io)
         return nothing
     end
@@ -82,11 +81,11 @@ function (p::ProgressLogger)(stage::Symbol, done::Integer, total::Integer)
     p.t_last = t
     elapsed = t - p.t_start
     if finished
-        println(p.io, "[$stage] $done/$total scan groups done ($(round(elapsed; digits = 1))s)")
+        println(p.io, "$done/$total scan groups done ($(round(elapsed; digits = 1))s)")
     else
         eta = elapsed * (total - done) / done
         pct = round(100 * done / total; digits = 1)
-        println(p.io, "[$stage] $done/$total scan groups ($(pct)%), ETA $(round(eta; digits = 1))s")
+        println(p.io, "$done/$total scan groups ($(pct)%), ETA $(round(eta; digits = 1))s")
     end
     # A redirected stdout is block-buffered, so progress on a long pass would otherwise
     # not reach the file until the stream closes — exactly when it is no longer useful.

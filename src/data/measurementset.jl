@@ -45,6 +45,10 @@ function _receptor_feed(letter::Char, receptors, antenna)
         )
     )
 end
+# `ms` as a Processing Set of one member.
+_one_member(ms::XRadio.MeasurementSet) =
+    XRadio.ProcessingSet(OrderedDict{Symbol, XRadio.MeasurementSet}(:ms => ms))
+
 # The baselines of `ms` in `baseline_id` order, as indices into `XRadio.antennas(ms)`.
 function _antenna_pairs(ms::XRadio.MeasurementSet)
     index = Dict(n => i for (i, n) in pairs(XRadio.antennas(ms)))

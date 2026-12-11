@@ -53,8 +53,8 @@
         d = first(dets)
         p, f = first(lookup(d, Gustavo.AntennaPair)), first(lookup(d, Gustavo.FeedPair))
         cell = det[Gustavo.Scan(At(metadata(d).scan)), Gustavo.AntennaPair(At(p)), Gustavo.FeedPair(At(f))]
-        src = d[Gustavo.AntennaPair(At(p)), Gustavo.FeedPair(At(f))]
-        @test cell.snr == src.snr && cell.delay == src.delay
+        src = (Gustavo.AntennaPair(At(p)), Gustavo.FeedPair(At(f)))
+        @test cell.snr == d.snr[src...] && cell.delay == d.delay[src...]
     end
 
     @testset "cat_scans combines per-scan results" begin
@@ -220,14 +220,36 @@
         @test_throws "measured no cell" FP.fringe_search_map(scan_det, ps; baseline = ("A1", "nope"))
         ps2, _ = _build_fringe_ps(; nscans = 2)
         @test_throws "must hold one scan" FP.fringe_search_map(scan_det, ps2)
+
+        # From the search options alone: the same surface and peak, with the
+        # pfa over that one search's cells.
+        ms = FP.fringe_search_map(metadata(scan_det).search, ps; baseline = pair, feeds)
+        @test labels(ms) == (scan, pair, feeds)
+        @test parent(ms.snr) == parent(m.snr)
+        @test (ms.detection.delay, ms.detection.rate, ms.detection.snr) == (m.detection.delay, m.detection.rate, m.detection.snr)
+        @test ms.ncells == metadata(scan_det).search_cells
+        @test ms.ncells < m.ncells && ms.pfa <= m.pfa
+        @test_throws UndefKeywordError FP.fringe_search_map(FP.FringeSearch(), ps; baseline = pair)
+
+        # A single Measurement Set: one spectral window searched on its own.
+        window = first(values(ps))
+        wdet = only(fit(FP.FringeSearch(), window))
+        mwin = FP.fringe_search_map(wdet, window)
+        wpair, wfeeds = labels(mwin)[2:3]
+        @test mwin.detection.snr ≈ maximum(wdet.snr) rtol = 1.0e-6
+        @test mwin.ncells == metadata(wdet).ncells
+        mfs = FP.fringe_search_map(FP.FringeSearch(), window; baseline = wpair, feeds = wfeeds)
+        @test parent(mfs.snr) == parent(mwin.snr)
+        @test mfs.ncells == metadata(wdet).search_cells
+        @test_throws "pass every spectral window" FP.fringe_search_map(scan_det, window)
     end
 
     @testset "fringe_search_map after a hierarchical (MBD) search" begin
         # The solve's detection comes from the hierarchical search; the plotted
         # surface is always the full grid, and its peak must sit on that detection.
         search = FP.FringeSearch(algorithm = FP.HierarchicalMBD())
-        gc = FP._GroupCells(ps, sol.geom)
-        @test !isnothing(FP._search_axes(gc.freqs, gc.times, search, ComplexF32).mbd)
+        gc = FP.GroupCells(ps, sol.geom)
+        @test FP._search_axes(gc.freqs, gc.times, search, ComplexF32).grid isa FP.MBDAxes
         mbd = fit(search, ps)
         mdet = FP.fringe_detections(mbd)
         m = FP.fringe_search_map(only(mbd), ps)

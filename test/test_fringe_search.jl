@@ -7,6 +7,7 @@ using Random
 using Statistics: mean
 
 const FR = Gustavo.Fring
+@isdefined(search_plane) || include("plane_search.jl")
 
 # Build a noiseless fringe block V[chan,time] = A·exp(i[φ + 2πτ(f−f0) + 2πṙ(t−t0)]).
 function inject_fringe(freqs, times, f0, t0; delay, rate, phase, amp = 1.0)
@@ -34,7 +35,7 @@ end
 
     V = inject_fringe(freqs, times, f0, t0; delay = τ_true, rate = ṙ_true, phase = φ_true)
     W = ones(size(V))
-    det = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0)
+    det = search_plane(V, W, freqs, times, f0, t0)
 
     @test det.valid
     # Bin spacing sets the tolerance; quadratic interp pushes well below it.
@@ -54,7 +55,7 @@ end
     f0, t0 = freqs[1], times[1]
     τ, ṙ, φ = -20.0e-9, -6.0e-3, -1.3
     V = inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = φ)
-    det = FR.baseline_fringe_search(FR.fringe_plane(V, ones(size(V)), freqs, times), f0, t0)
+    det = search_plane(V, ones(size(V)), freqs, times, f0, t0)
     @test isapprox(det.delay, τ; atol = 1.0e-9)
     @test isapprox(det.rate, ṙ; atol = 5.0e-4)
     @test isapprox(rem2pi(det.phase - φ, RoundNearest), 0.0; atol = 2.0e-2)
@@ -66,7 +67,7 @@ end
     freqs = 43.0e9 .+ (0:(nchan - 1)) .* 0.5e6
     f0 = mean(freqs)
     Vmat = inject_fringe(freqs, [0.0], f0, 0.0; delay = 15.0e-9, rate = 0.0, phase = 0.4)
-    det = FR.baseline_fringe_search(FR.fringe_plane(Vmat, ones(size(Vmat)), freqs, [0.0]), f0, 0.0)
+    det = search_plane(Vmat, ones(size(Vmat)), freqs, [0.0], f0, 0.0)
     @test det.rate == 0.0
     @test isapprox(det.delay, 15.0e-9; atol = 1.0e-9)
     @test isapprox(rem2pi(det.phase - 0.4, RoundNearest), 0.0; atol = 2.0e-2)
@@ -76,13 +77,9 @@ end
     times = (0:(nt - 1)) .* 0.5
     t0 = mean(times)
     Vmat2 = inject_fringe([43.0e9], times, 43.0e9, t0; delay = 0.0, rate = 10.0e-3, phase = -0.2)
-    det2 = FR.baseline_fringe_search(FR.fringe_plane(Vmat2, ones(size(Vmat2)), [43.0e9], times), 43.0e9, t0)
+    det2 = search_plane(Vmat2, ones(size(Vmat2)), [43.0e9], times, 43.0e9, t0)
     @test det2.delay == 0.0
     @test isapprox(det2.rate, 10.0e-3; atol = 5.0e-4)
-
-    # A vector that matches neither axis is a shape error, not a search failure.
-    @test_throws DimensionMismatch FR.fringe_plane(vec(Vmat2)[1:3], ones(3), [43.0e9], times)
-    @test_throws "matches neither" FR.fringe_plane(vec(Vmat2)[1:3], ones(3), [43.0e9], times)
 end
 
 @testset "Fringe search: shape validation" begin
@@ -91,13 +88,11 @@ end
     times = collect(0:(nt - 1)) .* 0.5
     V = ones(ComplexF64, nchan, nt)
 
-    @test_throws DimensionMismatch FR.fringe_plane(V, ones(nchan, nt - 1), freqs, times)
-    @test_throws "same shape" FR.fringe_plane(V, ones(nchan, nt - 1), freqs, times)
-    @test_throws DimensionMismatch FR.fringe_plane(V, ones(nchan, nt), freqs[1:(end - 1)], times)
-    @test_throws "expected (length(freqs), length(times))" FR.fringe_plane(V, ones(nchan, nt), freqs[1:(end - 1)], times)
-
-    # A flag layer off the vis axes is caught too.
-    @test_throws "same shape" FR.fringe_plane(V, ones(nchan, nt), freqs, times; flags = falses(nchan, nt - 1))
+    f0, t0 = first(freqs), first(times)
+    @test_throws DimensionMismatch search_plane(V, ones(nchan, nt - 1), freqs, times, f0, t0)
+    @test_throws DimensionMismatch search_plane(V, ones(nchan, nt), freqs, times, f0, t0; flags = falses(nchan, nt - 1))
+    @test_throws "a coordinate vector has axes" search_plane(V, ones(nchan, nt), freqs[1:(end - 1)], times, f0, t0)
+    @test_throws "a coordinate vector has axes" search_plane(V, ones(nchan, nt), freqs, times[1:(end - 1)], f0, t0)
 end
 
 @testset "Fringe search: multi-band gapped frequency axis" begin
@@ -113,7 +108,7 @@ end
     t0 = mean(times)
     τ, ṙ, φ = 5.0e-9, 4.0e-3, 0.9
     V = inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = φ)
-    det = FR.baseline_fringe_search(FR.fringe_plane(V, ones(size(V)), freqs, times), f0, t0)
+    det = search_plane(V, ones(size(V)), freqs, times, f0, t0)
     @test det.valid
     @test isapprox(det.delay, τ; atol = 1.0e-9)
     @test isapprox(det.rate, ṙ; atol = 5.0e-4)
@@ -130,12 +125,12 @@ end
     # Flag half the channels (and inject garbage there) — result must be unchanged.
     W[1:2:end, :] .= 0.0
     V[1:2:end, :] .= 1.0e6 .* cis(2.3)
-    det = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0)
+    det = search_plane(V, W, freqs, times, f0, t0)
     @test det.valid
     @test isapprox(det.delay, 9.0e-9; atol = 1.5e-9)
 
     # All flagged → invalid, zeroed detection.
-    det0 = FR.baseline_fringe_search(FR.fringe_plane(V, zeros(size(V)), freqs, times), f0, t0)
+    det0 = search_plane(V, zeros(size(V)), freqs, times, f0, t0)
     @test !det0.valid
     @test det0.snr == 0.0
 end
@@ -160,7 +155,7 @@ end
         V = inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = 0.0, amp = A)
         V .+= σ .* (randn(rng, size(V)) .+ im .* randn(rng, size(V))) ./ sqrt(2)
         W = fill(1 / σ^2, size(V))
-        det = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0)
+        det = search_plane(V, W, freqs, times, f0, t0)
         push!(snrs, det.snr)
         @test det.valid
         @test det.pfa < 1.0e-4
@@ -172,7 +167,7 @@ end
     # Pure noise (no fringe): still MEASURED — the search reports the best peak it
     # found and leaves the verdict to `pfa`, which here is nowhere near a detection.
     Vn = σ .* (randn(rng, nchan, nt) .+ im .* randn(rng, nchan, nt)) ./ sqrt(2)
-    detn = FR.baseline_fringe_search(FR.fringe_plane(Vn, fill(1 / σ^2, nchan, nt), freqs, times), f0, t0)
+    detn = search_plane(Vn, fill(1 / σ^2, nchan, nt), freqs, times, f0, t0)
     @test detn.valid
     @test detn.pfa > 1.0e-4
 end
@@ -187,7 +182,7 @@ end
     V = inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = φ)
     W = ones(size(V))
 
-    m = FR.baseline_fringe_map(FR.fringe_plane(V, W, freqs, times), f0, t0)
+    m = map_plane(V, W, freqs, times, f0, t0)
     @test m isa FR.FringeSearchMap
     delays, rates = lookup(m.snr, FR.FringeDelay), lookup(m.snr, FR.FringeRate)
     @test size(m.snr) == (length(delays), length(rates))
@@ -198,7 +193,7 @@ end
 
     # The embedded detection is what the standalone search returns (≈ only
     # because the two calls plan separate FFTW MEASURE transforms).
-    det = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0)
+    det = search_plane(V, W, freqs, times, f0, t0)
     @test isapprox(m.detection.delay, det.delay; rtol = 1.0e-10, atol = 1.0e-20)
     @test isapprox(m.detection.rate, det.rate; rtol = 1.0e-10, atol = 1.0e-15)
     @test isapprox(m.detection.snr, det.snr; rtol = 1.0e-10)
@@ -213,11 +208,12 @@ end
     @test isapprox(rates[pk[2]], ṙ; atol = rbin)
     # ...and its height matches the refined detection SNR to within the grid's
     # scalloping loss. A peak falling between cells is read low by up to
-    # sinc(1/2oversample) on each axis, so the bound follows `oversample` rather
-    # than being a fixed tolerance; the exact re-evaluated peak is never below
-    # the discrete one.
-    osr = FR._resolve_oversample(opts.oversample, FR._uniform_axis(freqs), nchan)
-    @test maximum(m.snr) >= det.snr * sinc(1 / 2osr)^2
+    # sinc(1/2oversample) on each axis, so the bound follows each axis's factor
+    # rather than being a fixed tolerance; the exact re-evaluated peak is never
+    # below the discrete one.
+    osf = FR._resolve_oversample(opts.oversample, FR._uniform_axis(freqs), nchan)
+    ost = FR._resolve_oversample(opts.oversample, FR._uniform_axis(times), nt)
+    @test maximum(m.snr) >= det.snr * sinc(1 / 2osf) * sinc(1 / 2ost)
     @test maximum(m.snr) <= det.snr * (1 + 1.0e-9)
 
     # A strong fringe is a secure detection.
@@ -227,13 +223,13 @@ end
     # Pure noise: the peak is consistent with the sidelobe forest (PFA not small).
     rng = MersenneTwister(0x000FA15E)
     Vn = (randn(rng, nchan, nt) .+ im .* randn(rng, nchan, nt)) ./ sqrt(2)
-    mn = FR.baseline_fringe_map(FR.fringe_plane(Vn, W, freqs, times), f0, t0)
+    mn = map_plane(Vn, W, freqs, times, f0, t0)
     @test mn.detection.valid                 # measured, not accepted
     @test mn.detection.pfa > 1.0e-3
     @test mn.pfa > 1.0e-3
 
     # All-flagged block → empty map, invalid detection.
-    m0 = FR.baseline_fringe_map(FR.fringe_plane(V, zeros(size(V)), freqs, times), f0, t0)
+    m0 = map_plane(V, zeros(size(V)), freqs, times, f0, t0)
     @test isempty(m0.snr)
     @test !m0.detection.valid
     @test isnan(m0.pfa)
@@ -280,12 +276,18 @@ end
         0, FR._uniform_axis(bands(16.0e6)), 64,
     )
 
-    # The resolved factor is what the grid is built at.
+    # Each axis is padded by its own resolved factor: gapped bands need 4, the
+    # contiguous integrations 2, and an explicit factor pads both.
     freqs = bands(48.0e6)
     fax = FR._uniform_axis(freqs)
     ax = FR._search_axes(freqs, times, FR.FringeSearch(), ComplexF64)
     @test ax.nf_pad == FR._fast_fft_size(4 * fax.n)
-    @test ax.nt_pad == FR._fast_fft_size(4 * nt)
+    @test ax.nt_pad == FR._fast_fft_size(2 * nt)
+    ax3 = FR._search_axes(freqs, times, FR.FringeSearch(oversample = 3), ComplexF64)
+    @test (ax3.nf_pad, ax3.nt_pad) == (FR._fast_fft_size(3 * fax.n), FR._fast_fft_size(3 * nt))
+    # Two halves of a scan with a hole as long as both (sparsity 2) need 4.
+    split = vcat(times, times .+ 3 * (times[end] - times[begin] + step(times)))
+    @test FR._resolve_oversample(:auto, FR._uniform_axis(split), length(split)) == 4
 
     # Identifying the right lobe is what the grid buys: on separated bands a
     # one-cell grid reports an alias, while `:auto` (4 here) recovers the delay.
@@ -294,22 +296,42 @@ end
     τ, ṙ, φ = 4.0e-9, 6.0e-3, 0.3
     V = inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = φ)
     W = ones(size(V))
-    plane = FR.fringe_plane(V, W, freqs, times)
-    d_auto = FR.baseline_fringe_search(plane, f0, t0)
-    d_one = FR.baseline_fringe_search(plane, f0, t0; opts = FR.FringeSearch(oversample = 1))
+    d_auto = search_plane(V, W, freqs, times, f0, t0)
+    d_one = search_plane(V, W, freqs, times, f0, t0; opts = FR.FringeSearch(oversample = 1))
     @test isapprox(d_auto.delay, τ; atol = 0.5e-9)
     @test abs(d_one.delay - τ) > 10.0e-9                  # landed on another lobe
 
-    # The hierarchical path floors its band grids at 4 and takes only its rate
-    # axis from `oversample`, so a coarse request does not degrade its delay.
+    # Bands whose origins share a grid finer than a band's width have an
+    # ambiguity wider than a band's delay resolution: the hierarchical search
+    # must report the delay the full grid finds, not a branch beside it.
+    let mixed = reduce(vcat, [3.0e9 + o * 1.0e6 .+ (0:15) .* 2.0e6 for o in (0, 64, 160, 352, 2048, 2112, 2208, 2400, 5000, 5064, 5160, 5352)]),
+            tm = collect((0:59) .* 30.0), rng = MersenneTwister(3)
+        fm0, tm0 = mean(mixed), mean(tm)
+        σ = sqrt(length(mixed) * length(tm)) / 10
+        rw = (-0.95 / 60, 0.95 / 60)
+        hier = FR.FringeSearch(rate_window = rw, algorithm = FR.HierarchicalMBD())
+        full = FR.FringeSearch(rate_window = rw, algorithm = FR.FullGrid())
+        @test FR._search_axes(mixed, tm, hier, ComplexF32).grid.ambig > 1 / 32.0e6
+        agree = map(1:12) do _
+            τ, ṙ = (2rand(rng) - 1) * 225.0e-9, (2rand(rng) - 1) * 0.8 / 60
+            V = [ComplexF32(cis(2π * τ * (f - fm0) + 2π * ṙ * (t - tm0)) + σ * complex(randn(rng), randn(rng))) for f in mixed, t in tm]
+            W = fill(Float32(1 / σ^2), size(V))
+            dh = search_plane(V, W, mixed, tm, fm0, tm0; opts = hier)
+            dg = search_plane(V, W, mixed, tm, fm0, tm0; opts = full)
+            abs(dh.delay - dg.delay) < 0.1e-9
+        end
+        @test all(agree)
+    end
+
+    # The hierarchical path floors its band grids at 4, so a coarse request does
+    # not degrade its delay.
     vgos = bands(100.0e6, 8)
     fv0 = mean(vgos)
     Vv = inject_fringe(vgos, times, fv0, t0; delay = τ, rate = ṙ, phase = φ)
     Wv = ones(size(Vv))
-    planev = FR.fringe_plane(Vv, Wv, vgos, times)
-    @test FR._search_axes(vgos, times, FR.FringeSearch(), ComplexF64).mbd !== nothing
+    @test FR._search_axes(vgos, times, FR.FringeSearch(), ComplexF64).grid isa FR.MBDAxes
     for os in (1, 2, :auto)
-        d = FR.baseline_fringe_search(planev, fv0, t0; opts = FR.FringeSearch(oversample = os))
+        d = search_plane(Vv, Wv, vgos, times, fv0, t0; opts = FR.FringeSearch(oversample = os))
         @test isapprox(d.delay, τ; atol = 0.5e-9)
     end
 end
@@ -331,8 +353,8 @@ end
     auto = FR.FringeSearch()
     full = FR.FringeSearch(algorithm = FR.FullGrid())
     mbd = FR.FringeSearch(algorithm = FR.HierarchicalMBD())
-    @test FR._search_axes(freqs, times, auto, ComplexF64).mbd !== nothing     # auto → hierarchical
-    @test FR._search_axes(freqs, times, full, ComplexF64).mbd === nothing
+    @test FR._search_axes(freqs, times, auto, ComplexF64).grid isa FR.MBDAxes     # auto → hierarchical
+    @test FR._search_axes(freqs, times, full, ComplexF64).grid isa FR.FullGridAxes
 
     # Delay spanning MANY ambiguities (137.3 ns ≈ 8.8 × A) — the arbitration must
     # unfold it; plus a rate and phase.
@@ -340,9 +362,9 @@ end
     V = inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = φ, amp = 0.7)
     W = ones(size(V))
 
-    dm = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = mbd)
-    df = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = full)
-    da = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = auto)
+    dm = search_plane(V, W, freqs, times, f0, t0; opts = mbd)
+    df = search_plane(V, W, freqs, times, f0, t0; opts = full)
+    da = search_plane(V, W, freqs, times, f0, t0; opts = auto)
     @test da.delay == dm.delay                                    # auto took the mbd path
     for d in (dm, df)
         @test d.valid
@@ -363,8 +385,8 @@ end
     σ = 0.5
     Vn = V .+ σ .* (randn(rng, size(V)) .+ im .* randn(rng, size(V))) ./ sqrt(2)
     Wn = fill(1 / σ^2, size(V))
-    dn = FR.baseline_fringe_search(FR.fringe_plane(Vn, Wn, freqs, times), f0, t0; opts = mbd)
-    dnf = FR.baseline_fringe_search(FR.fringe_plane(Vn, Wn, freqs, times), f0, t0; opts = full)
+    dn = search_plane(Vn, Wn, freqs, times, f0, t0; opts = mbd)
+    dnf = search_plane(Vn, Wn, freqs, times, f0, t0; opts = full)
     @test dn.valid
     @test isapprox(dn.delay, τ; atol = 1.0e-9)
     @test isapprox(dn.rate, ṙ; atol = 5.0e-4)
@@ -374,27 +396,27 @@ end
     Vf = copy(V); Wf = copy(W)
     Wf[1:(2 * nchan_b), :] .= 0.0
     Vf[1:(2 * nchan_b), :] .= 1.0e6 .* cis(1.1)
-    dflag = FR.baseline_fringe_search(FR.fringe_plane(Vf, Wf, freqs, times), f0, t0; opts = mbd)
+    dflag = search_plane(Vf, Wf, freqs, times, f0, t0; opts = mbd)
     @test dflag.valid
     @test isapprox(dflag.delay, τ; atol = 0.5e-9)
 
     # All flagged → invalid.
-    d0 = FR.baseline_fringe_search(FR.fringe_plane(V, zeros(size(V)), freqs, times), f0, t0; opts = mbd)
+    d0 = search_plane(V, zeros(size(V)), freqs, times, f0, t0; opts = mbd)
     @test !d0.valid
 
     # A CONTIGUOUS band is a single block: an explicit HierarchicalMBD throws,
     # and :auto runs the full path with identical results.
     fc = 43.0e9 .+ (0:63) .* 0.5e6
     @test_throws "1 band block" FR._search_axes(fc, times, mbd, ComplexF64)
-    @test FR._search_axes(fc, times, auto, ComplexF64).mbd === nothing
+    @test FR._search_axes(fc, times, auto, ComplexF64).grid isa FR.FullGridAxes
     Vc = inject_fringe(fc, times, mean(fc), t0; delay = 9.0e-9, rate = 3.0e-3, phase = 0.2)
-    d1 = FR.baseline_fringe_search(FR.fringe_plane(Vc, ones(size(Vc)), fc, times), mean(fc), t0; opts = auto)
-    d2 = FR.baseline_fringe_search(FR.fringe_plane(Vc, ones(size(Vc)), fc, times), mean(fc), t0; opts = full)
+    d1 = search_plane(Vc, ones(size(Vc)), fc, times, mean(fc), t0; opts = auto)
+    d2 = search_plane(Vc, ones(size(Vc)), fc, times, mean(fc), t0; opts = full)
     @test d1.delay == d2.delay && d1.snr == d2.snr
 
     # Degenerate time axis (one AP): delay-only search through the mbd path.
     V1 = inject_fringe(freqs, [0.0], f0, 0.0; delay = 40.0e-9, rate = 0.0, phase = 0.3)
-    dd = FR.baseline_fringe_search(FR.fringe_plane(V1, ones(size(V1)), freqs, [0.0]), f0, 0.0; opts = mbd)
+    dd = search_plane(V1, ones(size(V1)), freqs, [0.0], f0, 0.0; opts = mbd)
     @test dd.rate == 0.0
     @test isapprox(dd.delay, 40.0e-9; atol = 0.5e-9)
 
@@ -406,14 +428,13 @@ end
         append!(fv, 3.0e9 .+ off .+ (0:15) .* Δf)
     end
     axv = FR._search_axes(fv, times, mbd, ComplexF64)
-    @test axv.mbd !== nothing
-    @test axv.mbd.bc_step ≈ 32.0e6 rtol = 1.0e-9            # true GCD, not median/2^k
-    @test axv.mbd.ambig ≈ 1 / 32.0e6 rtol = 1.0e-9
+    @test axv.grid isa FR.MBDAxes
+    @test axv.grid.ambig ≈ 1 / 32.0e6 rtol = 1.0e-9           # the true GCD, 32 MHz
     f0v = mean(fv)
     τv = 55.0e-9                                            # ≫ A = 31.25 ns
     Vv = inject_fringe(fv, times, f0v, t0; delay = τv, rate = 2.0e-3, phase = 0.5)
-    dv = FR.baseline_fringe_search(FR.fringe_plane(Vv, ones(size(Vv)), fv, times), f0v, t0; opts = mbd)
-    dvf = FR.baseline_fringe_search(FR.fringe_plane(Vv, ones(size(Vv)), fv, times), f0v, t0; opts = full)
+    dv = search_plane(Vv, ones(size(Vv)), fv, times, f0v, t0; opts = mbd)
+    dvf = search_plane(Vv, ones(size(Vv)), fv, times, f0v, t0; opts = full)
     @test dv.valid
     @test isapprox(dv.delay, τv; atol = 0.5e-9)
     @test isapprox(dv.delay, dvf.delay; atol = 0.5e-9)
@@ -423,9 +444,9 @@ end
     # estimate is defined) the map peak tracks the detection SNR; the noiseless
     # limit is degenerate (both "noise" estimates measure different sidelobe
     # floors), so compare there.
-    m = FR.baseline_fringe_map(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = auto)
+    m = map_plane(V, W, freqs, times, f0, t0; opts = auto)
     @test m.detection.delay == da.delay                            # detection = solver's search
-    mn2 = FR.baseline_fringe_map(FR.fringe_plane(Vn, Wn, freqs, times), f0, t0; opts = auto)
+    mn2 = map_plane(Vn, Wn, freqs, times, f0, t0; opts = auto)
     @test isapprox(mn2.detection.delay, dn.delay; atol = 1.0e-12)
     @test isapprox(maximum(mn2.snr), mn2.detection.snr; rtol = 0.15)
 end
@@ -448,10 +469,14 @@ end
     @test eltype(ax.delays) === Float32
     @test eltype(ax.rates) === Float32
 
-    ws = FR.FringeWorkspace(ComplexF32)
-    det = FR.baseline_fringe_search(FR.fringe_plane(V32, W32, freqs, times), f0, t0; workspace = ws)
-    @test eltype(ws.G) === ComplexF32
-    @test eltype(ws.D) === ComplexF32
+    F = falses(size(V32))
+    weigh(V, W, F) = FR._weigh_plane!(similar(V), similar(V, real(eltype(V))), V, W, F)
+    ws = FR.FringeWorkspace(weigh(V32, W32, F)..., X -> FR.scratch(ax.grid, ax, X))
+    @test eltype(ws.scratch.G) === ComplexF32
+    @test eltype(ws.scratch.D) === ComplexF32
+    @test eltype(ws.buffers.Y) === ComplexF32
+    lik = FR.FringeLikelihood(ws.X, ws.Wm, freqs, times, f0, t0)
+    det = @inferred FR._baseline_fringe_search(ws, lik, ax, FR.FringeSearch(), 1.0)
     @test det isa FR.Detection{Float32}
 
     @test det.valid
@@ -472,33 +497,25 @@ end
     Vm32 = ComplexF32.(Vm64)
     Wm32 = ones(Float32, size(Vm32))
     mbd = FR.FringeSearch(algorithm = FR.HierarchicalMBD())
-    wsm = FR.FringeWorkspace(ComplexF32)
-    detm = FR.baseline_fringe_search(FR.fringe_plane(Vm32, Wm32, freqs_m, times), f0m, t0; opts = mbd, workspace = wsm)
+    axm = FR._search_axes(freqs_m, times, mbd, ComplexF32)
+    wsm = FR.FringeWorkspace(weigh(Vm32, Wm32, falses(size(Vm32)))..., X -> FR.scratch(axm.grid, axm, X))
+    @test wsm.scratch isa FR.MBDScratch
+    @test eltype(wsm.scratch.Gb) === ComplexF32 && eltype(wsm.scratch.stage1) === ComplexF32
+    likm = FR.FringeLikelihood(wsm.X, wsm.Wm, freqs_m, times, f0m, t0)
+    detm = @inferred FR._baseline_fringe_search(wsm, likm, axm, mbd, 1.0)
+    @test @allocated(FR._baseline_fringe_search(wsm, likm, axm, mbd, 1.0)) < sizeof(wsm.X)
     @test detm isa FR.Detection{Float32}
-    @test wsm.mbd isa FR._MBDWorkspace{ComplexF32}
-    @test eltype(wsm.mbd.Gb) === ComplexF32
     @test detm.valid
     @test isapprox(detm.delay, 137.3e-9; atol = 5.0f-9)
 
     # Sums and refined peaks stay at the compute precision, whatever the weight
     # eltype or the precision of the coordinates passed in.
-    F = falses(size(V32))
-    weigh(V, W, F) = FR._weigh_plane!(similar(V), similar(V, real(eltype(V))), V, W, F)
     X32, _ = @inferred weigh(V32, W32, F)
     @test first(weigh(V32, Float64.(W32), F)) == X32
-    @test @inferred(FR._exact_matched_filter(X32, freqs, times, f0, t0, τ_true, ṙ_true)) isa ComplexF32
-    @test @inferred(FR._phase_sum(V32[:, 1], freqs, f0, τ_true)) isa ComplexF32
-    pk = @inferred FR._polish_peak_exact!(
-        X32, freqs, times, f0, t0, τ_true, ṙ_true;
-        delay_bin = 1.0e-9, rate_bin = 1.0e-3, refine_delay = true, refine_rate = true,
-    )
-    @test pk.delay isa Float32 && pk.rate isa Float32
-    axm = FR._search_axes(freqs_m, times, mbd, ComplexF32)
-    @test @inferred(FR._stage2_value(wsm.mbd, axm.mbd, 1, 1, 1)) isa ComplexF32
-    Xm32, Wmm32 = weigh(Vm32, Wm32, falses(size(Vm32)))
-    @test @inferred(
-        FR._baseline_fringe_search(Xm32, Wmm32, freqs_m, times, f0m, t0, axm, wsm, mbd, 1.0)
-    ) isa FR.Detection{Float32}
+    lik32 = FR.FringeLikelihood(X32, W32, freqs, times, f0, t0)
+    @test @inferred(FR._matched_filter(lik32, τ_true, ṙ_true)) isa ComplexF32
+    pk = @inferred FR._mle(ws.buffers, lik32, (; delay = τ_true, rate = ṙ_true, delay_step = 1.0e-9, rate_step = 1.0e-3))
+    @test pk.delay isa Float32 && pk.rate isa Float32 && pk.D isa ComplexF32
 
     # The weighted plane holds w·v and w at usable samples and zero at the rest:
     # flagged, zero or negative weight, non-finite visibility or weight.
@@ -510,26 +527,45 @@ end
     @test first(weigh(Vb, Wb, Bool[true false; false false])) == zeros(ComplexF32, 2, 2)
 
     # The map is at the compute precision too, including a block with no usable data.
-    m32 = FR.baseline_fringe_map(FR.fringe_plane(V32, W32, freqs, times), f0, t0)
+    m32 = map_plane(V32, W32, freqs, times, f0, t0)
     @test eltype(m32.snr) === Float32 && eltype(lookup(m32.snr, FR.FringeDelay)) === Float32
     @test m32.detection isa FR.Detection{Float32}
-    empty32 = FR.baseline_fringe_map(FR.fringe_plane(V32, zero(W32), freqs, times), f0, t0)
+    empty32 = map_plane(V32, zero(W32), freqs, times, f0, t0)
     @test typeof(empty32) === typeof(m32)
     @test !empty32.detection.valid
 
-    @test_throws "coordinate vector" FR._exact_matched_filter(X32, freqs[2:end], times, f0, t0, τ_true, ṙ_true)
-    @test_throws "coordinate vector" FR._exact_matched_filter(X32, freqs, times[2:end], f0, t0, τ_true, ṙ_true)
+    @test_throws "coordinate vector" FR.FringeLikelihood(X32, W32, freqs[2:end], times, f0, t0)
+    @test_throws "coordinate vector" FR.FringeLikelihood(X32, W32, freqs, times[2:end], f0, t0)
 end
 
-# An algorithm defined OUTSIDE the package — the only thing that proves
-# `AbstractSearchAlgorithm` is a real extension point rather than a declared one.
-struct _ProbeFullGrid <: FR.AbstractSearchAlgorithm end
-FR._mbd_axes(::_ProbeFullGrid, freqs, fax, tax, rates, opts, ::Type{C}) where {C} = nothing
+@testset "MLE from a coarse peak" begin
+    nchan, nt = 64, 40
+    freqs = 43.0e9 .+ (0:(nchan - 1)) .* 0.5e6
+    times = collect((0:(nt - 1)) .* 2.0)
+    f0, t0 = mean(freqs), mean(times)
+    τ, ṙ = 37.3e-9, 0.0123
+    X, Wm = weighted_plane(inject_fringe(freqs, times, f0, t0; delay = τ, rate = ṙ, phase = 0.4), ones(nchan, nt))
+    lik = FR.FringeLikelihood(X, Wm, freqs, times, f0, t0)
+    buf = FR._mle_buffers(X)
+    dstep, rstep = 1 / (2 * nchan * 0.5e6), 1 / (2 * nt * 2.0)
+    # From anywhere within half a grid step, the maximum and its exact filter.
+    for (a, b) in ((0.4, 0.4), (-0.4, 0.3), (0.0, -0.45))
+        start = (; delay = τ + a * dstep, rate = ṙ + b * rstep, delay_step = dstep, rate_step = rstep)
+        pk = FR._mle(buf, lik, start)
+        @test abs(pk.delay - τ) < 1.0e-4 * dstep && abs(pk.rate - ṙ) < 1.0e-4 * rstep
+        @test abs(pk.D) / lik.Wsum ≈ 1 rtol = 1.0e-8
+        @test angle(pk.D) ≈ 0.4 atol = 1.0e-6
+    end
+    # A zero step holds that coordinate.
+    held = FR._mle(buf, lik, (; delay = τ + 0.3dstep, rate = ṙ + 0.2rstep, delay_step = dstep, rate_step = 0.0))
+    @test held.rate == ṙ + 0.2rstep
+    mle_allocations(buf, lik, start) = @allocated FR._mle(buf, lik, start)
+    start = (; delay = τ, rate = ṙ, delay_step = dstep, rate_step = rstep)
+    mle_allocations(buf, lik, start)
+    @test mle_allocations(buf, lik, start) == 0
+end
 
-# Subtypes the seam but implements nothing.
-struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
-
-@testset "Search algorithm seam" begin
+@testset "Search algorithm choice" begin
     # A VGOS-style axis: 8 narrow bands spread over a wide span, so :auto
     # resolves to the hierarchical path and the two built-ins differ.
     Δf = 1.0e6
@@ -541,10 +577,7 @@ struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
     fax = FR._uniform_axis(freqs)
 
     @test FR._resolve_algorithm(:auto, freqs, fax) isa FR.HierarchicalMBD
-    # An explicit algorithm passes through untouched, including a foreign one.
-    for alg in (FR.FullGrid(), FR.HierarchicalMBD(), _ProbeFullGrid())
-        @test FR._resolve_algorithm(alg, freqs, fax) === alg
-    end
+    # An explicit algorithm passes through untouched.
     # A contiguous axis has nothing to decompose, so :auto stays on the full grid.
     contig = collect(8.0e9 .+ (0:127) .* Δf)
     @test FR._resolve_algorithm(:auto, contig, FR._uniform_axis(contig)) isa FR.FullGrid
@@ -559,47 +592,33 @@ struct _ProbeUnimplemented <: FR.AbstractSearchAlgorithm end
     @test_throws "no rate falls inside the rate window" FR._search_axes(
         freqs, times, FR.FringeSearch(algorithm = FR.HierarchicalMBD(), rate_window = (0.7, 0.8)), ComplexF64,
     )
-    @test FR._search_axes(freqs, times, mbd, ComplexF64).mbd !== nothing
-    @test FR._search_axes(contig, times, auto, ComplexF64).mbd === nothing
+    @test FR._search_axes(freqs, times, mbd, ComplexF64).grid isa FR.MBDAxes
+    @test FR._search_axes(contig, times, auto, ComplexF64).grid isa FR.FullGridAxes
 
-    # The foreign algorithm reaches the search and selects the full-grid path.
-    probe = FR.FringeSearch(algorithm = _ProbeFullGrid())
-    @test FR._search_axes(freqs, times, probe, ComplexF64).mbd === nothing
+    # An explicit FullGrid runs the full grid even where :auto would not.
+    @test FR._search_axes(freqs, times, FR.FringeSearch(algorithm = FR.FullGrid()), ComplexF64).grid isa FR.FullGridAxes
     f0, t0 = mean(freqs), mean(times)
     V = inject_fringe(freqs, times, f0, t0; delay = 13.7e-9, rate = 6.0e-3, phase = -0.9)
     W = ones(Float64, size(V))
-    d_probe = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = probe)
-    d_full = FR.baseline_fringe_search(
-        FR.fringe_plane(V, W, freqs, times), f0, t0; opts = FR.FringeSearch(algorithm = FR.FullGrid())
-    )
-    @test d_probe.delay == d_full.delay
-    @test d_probe.snr == d_full.snr
 
     # Channel order is immaterial: the whole axis reversed, or every band running
     # down in frequency as a lower-sideband window does, takes the same
     # hierarchical search and finds the same fringe.
-    d_up = FR.baseline_fringe_search(FR.fringe_plane(V, W, freqs, times), f0, t0; opts = mbd)
+    d_up = search_plane(V, W, freqs, times, f0, t0; opts = mbd)
     for perm in (reverse(eachindex(freqs)), reduce(vcat, [reverse(b * 16 .+ (1:16)) for b in 0:7]))
-        @test FR._search_axes(freqs[perm], times, mbd, ComplexF64).mbd !== nothing
-        @test FR._search_axes(freqs[perm], times, auto, ComplexF64).mbd !== nothing
-        d = FR.baseline_fringe_search(FR.fringe_plane(V[perm, :], W[perm, :], freqs[perm], times), f0, t0; opts = mbd)
+        @test FR._search_axes(freqs[perm], times, mbd, ComplexF64).grid isa FR.MBDAxes
+        @test FR._search_axes(freqs[perm], times, auto, ComplexF64).grid isa FR.MBDAxes
+        d = search_plane(V[perm, :], W[perm, :], freqs[perm], times, f0, t0; opts = mbd)
         @test d.delay ≈ d_up.delay
         @test d.rate ≈ d_up.rate
         @test d.snr ≈ d_up.snr
     end
 
-    # No silent fallback: an algorithm with no `_mbd_axes` method is an error,
-    # not a quiet switch to a different search.
-    @test_throws "defines no `Gustavo.Fring._mbd_axes` method" FR._search_axes(
-        freqs, times, FR.FringeSearch(algorithm = _ProbeUnimplemented()), ComplexF64
-    )
-
-    # The sentinel is the ONLY Symbol accepted; the retired :full/:mbd names
-    # fail loudly rather than being silently reinterpreted.
+    # `:auto` is the only Symbol accepted.
     for bogus in (:full, :mbd, :bogus)
         opts = FR.FringeSearch(algorithm = bogus)
         @test_throws ArgumentError FR._search_axes(freqs, times, opts, ComplexF64)
-        @test_throws "algorithm must be :auto or an AbstractSearchAlgorithm" FR._search_axes(
+        @test_throws "algorithm must be :auto, FullGrid() or HierarchicalMBD()" FR._search_axes(
             freqs, times, opts, ComplexF64
         )
     end
@@ -619,7 +638,7 @@ end
         ),
     )
     geom = Gustavo.Calibration.DataGeometry(group)
-    gc = FR._GroupCells(group, geom)
+    gc = FR.GroupCells(group, geom)
     lo, hi = only(values(full)), only(values(partial))
     nlo = length(XRadio.frequencies(lo))
 
@@ -627,7 +646,8 @@ end
     @test gc.antenna_pairs == [("A1", "A2"), ("A1", "A3"), ("A1", "A4"), ("A2", "A3"), ("A2", "A4"), ("A3", "A4")]
     @test gc.feeds == [(1, 1), (1, 2), (2, 1), (2, 2)]
 
-    ws = FR.FringeWorkspace(ComplexF32)
+    X, Wm = FR._plane_buffers(gc)
+    @test eltype(X) === ComplexF32 && eltype(Wm) === Float32 && size(X) == (length(gc.freqs), length(gc.times))
     # A member's weighted plane of one cell, as the gather builds it.
     member_plane(ms, pair, q) = let bi = findfirst(==(pair), collect(XRadio.baselines(ms)))
         p = findfirst(==(gc.feeds[q]), Gustavo.feed_pairs(ms)[:, bi])
@@ -635,20 +655,26 @@ end
         FR._weigh_plane!(similar(V, ComplexF32), similar(V, Float32), V, W, F)
     end
     j14 = findfirst(==(("A1", "A4")), gc.antenna_pairs)
-    X, Wm = FR._gather_cell!(ws, gc, j14, 2)
+    FR._gather_cell!(X, Wm, gc, j14, 2)
     @test (X[1:nlo, :], Wm[1:nlo, :]) == member_plane(lo, ("A1", "A4"), 2)
     @test all(iszero, X[(nlo + 1):end, :]) && all(iszero, Wm[(nlo + 1):end, :])
     j12 = findfirst(==(("A1", "A2")), gc.antenna_pairs)
-    X, Wm = FR._gather_cell!(ws, gc, j12, 3)
+    FR._gather_cell!(X, Wm, gc, j12, 3)
     @test (X[(nlo + 1):end, :], Wm[(nlo + 1):end, :]) == member_plane(hi, ("A1", "A2"), 3)
 
-    @inferred FR._gather_cell!(ws, gc, j12, 3)
+    @inferred FR._gather_cell!(X, Wm, gc, j12, 3)
     ax = FR._search_axes(gc.freqs, gc.times, FR.FringeSearch(), ComplexF32)
-    @inferred FR._baseline_fringe_search(
-        X, Wm, gc.freqs, gc.times, geom.f0, geom.t0, ax, ws, FR.FringeSearch(), 1.0,
-    )
+    ws = @inferred FR.FringeWorkspace(gc, X -> FR.scratch(ax.grid, ax, X))
+    lik = FR.FringeLikelihood(ws.X, ws.Wm, gc.freqs, gc.times, geom.f0, geom.t0)
+    @inferred FR._baseline_fringe_search(ws, lik, ax, FR.FringeSearch(), 1.0)
+    # A cell's gather and search run in its task's workspace: neither copies the plane.
+    search_cell() = FR._baseline_fringe_search(ws, lik, ax, FR.FringeSearch(), 1.0)
+    gather_cell() = FR._gather_cell!(ws.X, ws.Wm, gc, j12, 3)
+    gather_cell(); search_cell()
+    @test @allocated(gather_cell()) < sizeof(ws.X)
+    @test @allocated(search_cell()) < sizeof(ws.X)
 
-    det = FR.search_scan(group, geom, FR.FringeSearch())
+    det = scan_search(gc, geom)
     @test lookup(det, Gustavo.AntennaPair) == gc.antenna_pairs
     @test lookup(det, Gustavo.FeedPair) == gc.feeds
     @test all(det[:valid])
@@ -661,7 +687,7 @@ end
     # A NaN visibility with a positive weight lands in cell (A1, A2), feeds (1, 1).
     ms[:visibility][Gustavo.Polarization(At("RR")), Gustavo.BaselineID(1), Gustavo.Frequency(3), Ti(5)] = NaN
     geom = Gustavo.Calibration.DataGeometry(ps)
-    res = FR.search_scan(ps, geom, FR.FringeSearch())
+    res = scan_search(ps, geom)
     cell = (Gustavo.AntennaPair(At(("A1", "A2"))), Gustavo.FeedPair(At((1, 1))))
     # Station terms predicting the blind peak for that cell.
     delay, rate = map(1:2) do _
@@ -669,7 +695,7 @@ end
     end
     delay[AntennaName(At("A1")), Gustavo.Feed(1)] = res[:delay][cell...]
     rate[AntennaName(At("A1")), Gustavo.Feed(1)] = res[:rate][cell...]
-    s = FR.steer_scan(ps, geom, FR.FringeSearch(), (; delay, rate))
+    s = scan_steer(ps, geom, FR.FringeSearch(), (; delay, rate))
     @test eltype(s[:amp]) === Float32
     @test s[:amp][cell...] ≈ res[:amp][cell...] rtol = 1.0e-5
     @test s[:snr][cell...] ≈ res[:snr][cell...] rtol = 1.0e-5
