@@ -282,14 +282,7 @@ end
 
 How [`apriori_calibrate!`](@ref) places system temperatures, sampled on their
 own clock, on the visibilities' times: [`ScanMean`](@ref),
-[`LinearInTime`](@ref) or [`NearestInTime`](@ref). A new rule is a subtype with
-a method of
-
-    Gustavo.place_tsys(rule, rows, values, times, scans, half) -> Vector
-
-returning one temperature per visibility time (`NaN` for none), given the
-temperature rows' times and values (`NaN` where unmeasured), the visibility
-times and their scan names, and half the integration time.
+[`LinearInTime`](@ref) or [`NearestInTime`](@ref).
 """
 abstract type TsysPlacement end
 
@@ -317,6 +310,7 @@ The system temperature row nearest each visibility time.
 """
 struct NearestInTime <: TsysPlacement end
 
+# One temperature per visibility time (`NaN` for none), from the Tsys rows' times and values.
 function place_tsys(::ScanMean, rows, values, times, scans, half)
     out = fill(NaN, length(times))
     for s in unique(scans)

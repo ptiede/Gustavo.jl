@@ -165,7 +165,6 @@ end
     for n in (
             :AbstractSolver, :solve, :SolveContext, :solver_model, :solver_gauge, :each_group,
             :supports_antenna_heterogeneity, :can_fit, :validate_model, :resolve_gauge,
-            :place_tsys,
         )
         @test Base.ispublic(Gustavo, n)
         @test !Base.isexported(Gustavo, n)

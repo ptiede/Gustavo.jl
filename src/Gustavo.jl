@@ -103,7 +103,6 @@ export save_solution, load_solution
 # The solver-authoring hooks.
 public AbstractSolver, solve, SolveContext, solver_model, solver_gauge, each_group
 public supports_antenna_heterogeneity, can_fit, validate_model, resolve_gauge
-public place_tsys
 
 function __init__()
     Base.Experimental.register_error_hint(MethodError) do io, exc, _, _
