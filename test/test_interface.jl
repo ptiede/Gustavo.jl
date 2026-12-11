@@ -229,6 +229,15 @@ _all_params(sol) = reduce(vcat, [vec(parent(c.params)) for c in sol.components])
             @test parent(gains(back)) == parent(gains(sol))
         end
 
+        # A NaN parameter is never `==` to itself, but a copy is still `isequal`.
+        nan = deepcopy(first(sols))
+        first(nan.components).params[1] = NaN
+        path = joinpath(dir, "nan.zarr")
+        CAL.save_solution(path, nan)
+        back = CAL.load_solution(path)
+        @test isequal(back, nan) && hash(back) == hash(nan)
+        @test back != nan
+
         sol = first(sols)
         path = joinpath(dir, "fringe.zarr")
         @test_throws "exists" CAL.save_solution(path, sol)

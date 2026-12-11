@@ -72,9 +72,10 @@ fitting the next.
 The second form builds a solution from a flat parameter vector `θ` laid out by
 `layout` (1-based, `length(θ) == layout.nθ`), copying θ.
 
-Two solutions are `==` when their geometry, components and `info` are. `info`
-holds the fit's wall times (`t_pass`, `timing`), so two fits of the same data
-are not `==`; a solution and its [`load_solution`](@ref) copy are.
+Two solutions are `==` (`isequal`) when their geometry, components and `info`
+are. `info` holds the fit's wall times (`t_pass`, `timing`), so two fits of the
+same data are not equal; a solution and its [`load_solution`](@ref) copy are
+`isequal`, and also `==` unless they hold a `NaN`.
 """
 struct CalibrationSolution{G <: DataGeometry}
     geom::G
@@ -110,11 +111,15 @@ end
 
 Base.:(==)(a::ComponentFit, b::ComponentFit) =
     a.path == b.path && a.component == b.component && a.params == b.params
+Base.isequal(a::ComponentFit, b::ComponentFit) =
+    isequal(a.path, b.path) && isequal(a.component, b.component) && isequal(a.params, b.params)
 Base.hash(c::ComponentFit, h::UInt) =
     hash(c.params, hash(c.component, hash(c.path, hash(:ComponentFit, h))))
 
 Base.:(==)(a::CalibrationSolution, b::CalibrationSolution) =
     a.geom == b.geom && a.components == b.components && a.info == b.info
+Base.isequal(a::CalibrationSolution, b::CalibrationSolution) =
+    isequal(a.geom, b.geom) && isequal(a.components, b.components) && isequal(a.info, b.info)
 # `info` is left out: a `DimStack` in it hashes by identity.
 Base.hash(sol::CalibrationSolution, h::UInt) =
     hash(sol.components, hash(sol.geom, hash(:CalibrationSolution, h)))
