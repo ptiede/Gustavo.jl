@@ -11,6 +11,8 @@ using Dates: Date, DateTime
 import XRadio
 
 @isdefined(uvfits_fixture) || include("synthetic_uvfits.jl")
+# XRadio's FITS-IDI fixture writer, from its test directory.
+@isdefined(synthetic_fitsidi) || include(joinpath(pkgdir(XRadio), "test", "synthetic_fitsidi.jl"))
 
 # Light-seconds stored at Float32.
 const _UVW_RTOL = 1.0e-6
@@ -190,28 +192,28 @@ _quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") (:warn, r
         @test st.earth_rot_rate ≈ 360.98564385930001 atol = 1.0e-5
     end
 
-    idi = joinpath(@__DIR__, "..", "testdata", "references", "chain_two_scans.idifits")
     @testset "round trip of a fitsidi2msv4 store" begin
-        if isfile(idi)
-            dest = joinpath(mktempdir(), "chain.ps.zarr")
-            Test.@test_logs (:warn,) (:warn,) match_mode = :any XRadio.fitsidi2msv4(
-                idi, dest; mode = "w", release_date = "2000-01-01"
-            )
-            ps = Gustavo.materialize(open(XRadio.ProcessingSet, dest))
-            for m in _scan(ps, "2")
-                m[:flag][:, :, 3, 4] .= true
-                m[:weight][:, :, 3, 4] .= 0
-            end
-            out = _tmp()
-            _quiet_write(out, ps)
-            back = load_uvfits(out)
-            _test_same_set(ps, back; same_keys = false, time_atol = 0.01)
-            for m in _scan(back, "2")
-                @test all(_layer(m, :flag)[:, :, 3, 4])
-                @test all(iszero, _layer(m, :weight)[:, :, 3, 4])
-            end
-        else
-            @test_skip isfile(idi)
+        idi = joinpath(mktempdir(), "two_scans.idifits")
+        synthetic_fitsidi(
+            idi; baselines = [(1, 2), (1, 3), (2, 3)],
+            scans = [(; source = 1, start = 0.0, ntime = 3), (; source = 1, start = 600.0, ntime = 2)],
+        )
+        dest = joinpath(mktempdir(), "two_scans.ps.zarr")
+        Test.@test_logs (:warn,) (:warn,) match_mode = :any XRadio.fitsidi2msv4(
+            idi, dest; mode = "w", release_date = "2000-01-01"
+        )
+        ps = Gustavo.materialize(open(XRadio.ProcessingSet, dest))
+        for m in _scan(ps, "2")
+            m[:flag][:, :, 3, 2] .= true
+            m[:weight][:, :, 3, 2] .= 0
+        end
+        out = _tmp()
+        _quiet_write(out, ps)
+        back = load_uvfits(out)
+        _test_same_set(ps, back; same_keys = false, time_atol = 0.01)
+        for m in _scan(back, "2")
+            @test all(_layer(m, :flag)[:, :, 3, 2])
+            @test all(iszero, _layer(m, :weight)[:, :, 3, 2])
         end
     end
 
