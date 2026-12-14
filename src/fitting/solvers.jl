@@ -43,8 +43,8 @@ Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge} <: AbstractSolve
 end
 
 """
-    Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), hyper_optimizer = LBFGSB(m = 20),
-          hyper_tolerance = 5.0)
+    Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), source = SourceModel(),
+          hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 5.0)
 
 The per-integration station-gain stage (adhoc): solves each scan's per-AP
 station phases and log-amplitudes on the fringe/bandpass residual. What is fit
@@ -53,8 +53,10 @@ optional adhoc logamp component, and their priors — see
 [`Fring.default_adhoc_model`](@ref) for the default (feed-common, OU priors
 along time) form. Each scan is one joint solve ([`Fring.solve_joint_gains!`](@ref))
 of the scan's frequency-averaged visibilities, with the source coherence per
-station pair and feed pair profiled out and the priors' hyperparameters
-resolved per (station, feed node, scan). The data see only the phase
+station pair and feed pair modeled by `source`, a [`SourceModel`](@ref)
+(profiled out by default, or integrated out under a Gaussian prior with
+[`GaussianLevel`](@ref)), and the priors' hyperparameters resolved per
+(station, feed node, scan). The data see only the phase
 differences within an AP, so the priors hold each AP's common phase; `gauge`,
 an [`AbstractGauge`](@ref), then sets it, so the applied correction does not
 depend on it: `PinAntenna` holds the reference at 0, and `ZeroSumPhase`
@@ -72,14 +74,15 @@ evidence by `hyper_optimizer`, an [Optimization.jl](https://docs.sciml.ai/Optimi
 optimizer that takes a gradient and bounds (L-BFGS-B by default), until a
 Newton step would gain less than `hyper_tolerance` nats of log evidence.
 """
-Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, O} <: AbstractSolver
+Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: SourceModel, O} <: AbstractSolver
     model::M = Fring.default_adhoc_model()
     gauge::G = ZeroSumPhase()
+    source::S = SourceModel()
     hyper_optimizer::O = Fring.LBFGSB(m = 20)
     hyper_tolerance::Float64 = 5.0
-    function Adhoc(model::M, gauge::G, hyper_optimizer::O, hyper_tolerance) where {M, G, O}
+    function Adhoc(model::M, gauge::G, source::S, hyper_optimizer::O, hyper_tolerance) where {M, G, S, O}
         _check_solver_gauge(gauge, model)
-        return new{M, G, O}(model, gauge, hyper_optimizer, hyper_tolerance)
+        return new{M, G, S, O}(model, gauge, source, hyper_optimizer, hyper_tolerance)
     end
 end
 
@@ -228,7 +231,7 @@ _group_setup(::Adhoc, ctx::SolveContext) = (; ctx.layout, plans = Fring._adhoc_p
 
 _solve_group(s::Adhoc, ctx::SolveContext, setup, group) = Fring.adhoc_scan!(
     ctx.θ, group, ctx.geom, setup, ctx.gauge;
-    executor = inner_executor(ctx.exec), s.hyper_optimizer, s.hyper_tolerance,
+    executor = inner_executor(ctx.exec), s.source, s.hyper_optimizer, s.hyper_tolerance,
 )
 
 function solve(s::Adhoc, ctx::SolveContext)

@@ -74,6 +74,7 @@ export AbstractGauge, PinAntenna, ZeroSumPhase, ByComponent
 export calibrate, calibrate!
 export FringeSearch, FringeClosure, Stationization, OutlierMixture, default_fringe_model, Bandpass,
     Adhoc, default_adhoc_model, JointSmoother, PhaseCal
+export SourceModel, AbstractSourceLevel, FreeLevel, GaussianLevel, source_power_statistics, source_power
 export LeastSquares, SoftL1, FullGrid, HierarchicalMBD
 # The gain-model vocabulary: everything a `model =` argument is written
 # in — components, terms, segmentations, feed tyings — under a bare

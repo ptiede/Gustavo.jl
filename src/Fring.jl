@@ -53,6 +53,7 @@ include("Fring/branches.jl")
 # any solver stage.
 include("Fring/prior_fits.jl")
 include("Fring/weighted_sums.jl")
+include("Fring/source_model.jl")
 include("Fring/adhoc.jl")
 # The composable-pipeline engine: the solver capability checks, the
 # search over one streamed scan group, the model/plan routers, and the three
@@ -113,6 +114,7 @@ export FringeSearchMap, FringeDelay, FringeRate, fringe_search_map, fringe_pfa, 
 export Stationization, antenna_closure_residuals
 export LeastSquares, SoftL1, OutlierMixture
 export default_fringe_model, default_adhoc_model, default_adhoc_phase_prior, default_adhoc_logamp_prior
+export SourceModel, AbstractSourceLevel, FreeLevel, GaussianLevel, source_power_statistics, source_power
 export JointSmoother
 export TrackStatus, TrackNoData, TrackSolved, TrackFlat
 export fringe_snr_table, fringe_detections, cat_scans

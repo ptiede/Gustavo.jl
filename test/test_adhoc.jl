@@ -15,14 +15,14 @@ all_bl_a(nant) = [(a, b) for a in 1:nant for b in (a + 1):nant]
 const FULL_FEEDS = [(1, 1), (1, 2), (2, 1), (2, 2)]
 
 # Weighted sums `r = Σ w·v` and `w = Σ w` over (AntennaPair, FeedPair, Ti) of
-# `v = amp·flux[t]·exp(η[a, fa, t] + η[b, fb, t] + i(screen[a, fa, t] − screen[b, fb, t] + x[bl, p]))`
+# `v = amp·feed_amp[p]·flux[t]·exp(η[a, fa, t] + η[b, fb, t] + i(screen[a, fa, t] − screen[b, fb, t] + x[bl, p]))`
 # plus complex noise of standard deviation `σ` per component, one visibility per
 # cell with weight `1/σ²`. Station `i` is `"S$i"`; `drop(a, t)` leaves station `a`
 # out of AP `t`.
 function adhoc_sums(
         screen, feeds = FULL_FEEDS; x = nothing, amp = 1.0, σ = 0.01, rng = Xoshiro(1),
         times = 0.0:(size(screen, 3) - 1), drop = (a, t) -> false, T = Float64,
-        η = zeros(size(screen)), flux = ones(size(screen, 3)),
+        η = zeros(size(screen)), flux = ones(size(screen, 3)), feed_amp = ones(length(feeds)),
     )
     nant, _, nap = size(screen)
     bl = all_bl_a(nant)
@@ -31,7 +31,7 @@ function adhoc_sums(
     r, w = zeros(Complex{T}, ax), zeros(T, ax)
     for t in 1:nap, (p, (fa, fb)) in pairs(feeds), (bi, (a, b)) in pairs(bl)
         (drop(a, t) || drop(b, t)) && continue
-        v = amp * flux[t] * exp(η[a, fa, t] + η[b, fb, t]) * cis(screen[a, fa, t] - screen[b, fb, t] + (isnothing(x) ? 0.0 : x[bi, p])) +
+        v = amp * feed_amp[p] * flux[t] * exp(η[a, fa, t] + η[b, fb, t]) * cis(screen[a, fa, t] - screen[b, fb, t] + (isnothing(x) ? 0.0 : x[bi, p])) +
             σ * complex(randn(rng), randn(rng))
         r[bi, p, t], w[bi, p, t] = v / σ^2, 1 / σ^2
     end
@@ -282,7 +282,85 @@ end
     @test_logs (:warn, r"no odd loop") match_mode = :any FRa.solve_adhoc(r2, w2, names2; gauge = PinAntenna(1))
 end
 
-@testset "the hyperparameter fit's gradient is its Laplace evidence's" begin
+# With the source terms integrated out, the parallel hands' prior variance is
+# of the order of their power and the cross-hands' far below it.
+# A source power table for `GaussianLevel` over the station pairs and feed
+# pairs of the sums `r`, `P(fp)` on every station pair.
+power_table(r, P) = Dict(
+    "SRC" => DimArray(
+        [P(fp) for _ in lookup(r, FRa.AntennaPair), fp in lookup(r, FRa.FeedPair)],
+        (FRa.AntennaPair(collect(lookup(r, FRa.AntennaPair))), FRa.FeedPair(collect(lookup(r, FRa.FeedPair)))),
+    ),
+)
+
+@testset "solve_adhoc: source terms integrated out" begin
+    rng = Xoshiro(41)
+    nant, nap = 5, 40
+    screen = walk_screen(rng, nant, nap)
+    η = cumsum(0.01 .* randn(rng, nant, 2, nap); dims = 3)
+    η[:, 2, :] .= η[:, 1, :]
+    # Cross-hands without signal, as for an unpolarized source with no leakage.
+    r, w, names = adhoc_sums(screen; η, σ = 0.5, rng, feed_amp = [1.0, 0.0, 0.0, 1.0])
+    model = FRa.default_adhoc_model(; phase = OUPrior(; scale = 10.0, σ = 0.3), logamp = OUPrior(; scale = 60.0, σ = 0.05))
+    kw = (; gauge = ZeroSumPhase(), model, tolerance = 1.0e-5)
+
+    # A zero prior variance takes a source term as zero, so its data drop out:
+    # the cross-hands at zero variance give the fit without them.
+    P = fp -> fp[1] == fp[2] ? 0.5 : 0.0
+    source = SourceModel(; level = GaussianLevel(power_table(r, P)))
+    with_zero = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    w_parallel = copy(w)
+    for (p, fp) in pairs(lookup(w, FRa.FeedPair))
+        fp[1] == fp[2] || (parent(w_parallel)[:, p, :] .= 0)
+    end
+    without = FRa.solve_adhoc(r, w_parallel, names; source, field = "SRC", kw...)
+    @test parent(with_zero.phase) ≈ parent(without.phase) atol = 1.0e-6
+    @test parent(with_zero.logamp) ≈ parent(without.logamp) atol = 1.0e-6
+
+    # At high signal-to-noise the prior barely matters: the fit is the profiled one's.
+    r, w, names = adhoc_sums(screen; η, σ = 0.02, rng)
+    source = SourceModel(; level = GaussianLevel(power_table(r, _ -> 0.5)))
+    integrated = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    profiled = FRa.solve_adhoc(r, w, names; kw...)
+    @test maximum(abs, adhoc_error(integrated, screen)) < 0.05
+    @test maximum(abs, parent(integrated.phase) .- parent(profiled.phase)) < 1.0e-3
+
+    # The table must cover the scan's source, station pairs and feed pairs.
+    @test_throws "no entry for source OTHER" FRa.solve_adhoc(r, w, names; source, field = "OTHER", kw...)
+    partial = Dict("SRC" => power_table(r, _ -> 0.5)["SRC"][FRa.FeedPair(At([(1, 1), (2, 2)]))])
+    @test_throws "no entry for S1–S2, feed pair (1, 2)" FRa.solve_adhoc(r, w, names; source = SourceModel(; level = GaussianLevel(partial)), field = "SRC", kw...)
+    @test_throws "finite and ≥ 0" GaussianLevel(power_table(r, _ -> -1.0))
+end
+
+@testset "source_power" begin
+    # Per-scan statistics of a source whose coherence per scan is a complex
+    # Gaussian of variance `P` per real part, measured with variance `v`.
+    rng = Xoshiro(51)
+    pairs_ = [("A", "B"), ("A", "C"), ("B", "C")]
+    feeds = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    P = Dict((1, 1) => 2.0, (2, 2) => 2.0, (1, 2) => 0.02, (2, 1) => 0.0)
+    v = 0.01
+    stats = map(1:400) do _
+        x = [abs2(sqrt(P[fp]) * complex(randn(rng), randn(rng))) + sqrt(v) * randn(rng) for _ in pairs_, fp in feeds]
+        (; source = "SRC", x = DimArray(x, (FRa.AntennaPair(pairs_), FRa.FeedPair(feeds))), v = fill(v, FRa.AntennaPair(pairs_), FRa.FeedPair(feeds)))
+    end
+    table = source_power(stats)["SRC"]
+    # Each within four times its scatter over 400 scans: about 5% of `P` for
+    # the strong feed pairs, set by the spread of `|S|²`, and `√v/2/√400` for
+    # the weak one, set by the measurement noise.
+    for fp in ((1, 1), (2, 2))
+        @test all(p -> isapprox(p, P[fp]; rtol = 0.2), table[FRa.FeedPair(At(fp))])
+    end
+    @test all(p -> isapprox(p, P[(1, 2)]; atol = 0.01), table[FRa.FeedPair(At((1, 2)))])
+    # A feed pair without signal fits within its noise of zero.
+    @test all(<(0.01), table[FRa.FeedPair(At((2, 1)))])
+    silent = [(; s..., x = s.x .* 0 .+ sqrt(v) .* randn(rng, size(s.x))) for s in stats[1:20]]
+    @test all(<(0.05), source_power(silent)["SRC"])
+end
+
+@testset "the hyperparameter fit's gradient is its Laplace evidence's, source terms $label" for (label, power) in (
+        ("profiled", nothing), ("integrated out", fp -> fp[1] == fp[2] ? 0.5 : 0.01),
+    )
     rng = Xoshiro(31)
     nant, nap = 4, 30
     screen = walk_screen(rng, nant, nap)
@@ -299,10 +377,12 @@ end
         y = permutedims(x, (FRa.AntennaPair, FRa.FeedPair, Ti))
         DimArray(reshape(parent(y), 1, size(y)...), (FRa.Scan(1:1), FRa.DimensionalData.dims(y)...))
     end
+    precision = isnothing(power) ? nothing : [1 / power(fp) for _ in 1:1, _ in lookup(r, FRa.AntennaPair), fp in lookup(r, FRa.FeedPair)]
     tolerance, linsolve = 1.0e-6, FRa.LinearSolve.KrylovJL_CG(; linesearch = true)
     (; ctx, priors, x) = FRa._joint_setup(
         (; phase = [blocks.phase], logamp = [blocks.logamp]), (; r, w), geom;
         cover = [(t, 1) for _ in 1:1, t in eachindex(times)], max_iterations = 200, tolerance, linsolve, executor = SerialScheduler(),
+        precision,
     )
     est = FRa._estimated(ctx)
     ψ = FRa._log_hyper_vector(priors, ctx, est)
@@ -326,15 +406,22 @@ end
         (; sys, profile) = systems[obs]
         (; g, S, cells, σ) = profile
         n = size(sys.layout.K, 1)
+        # `K` less the elimination of each `S` and, on the log-amplitudes of a
+        # source term integrated out, its log term's rank-one part: `κ p pᵀ`
+        # with `κ = |S|²/D′ + 4/D′²`, `D′ = Σ p + λ`.
         B = zeros(n, length(cells.ranges))
-        D = zeros(length(cells.ranges))
-        for (j, rng) in pairs(cells.ranges), k in rng
-            q = cells.w[k] * abs2(g[cells.na[k]] * S[j] * conj(g[cells.nb[k]]))
-            D[j] += q
-            B[axes(sys.J, 2), j] .+= q .* (sys.J[cells.na[k], :] .+ σ .* sys.J[cells.nb[k], :])
+        κ = zeros(length(cells.ranges))
+        for (j, rng) in pairs(cells.ranges)
+            D = 0.0
+            for k in rng
+                p = cells.w[k] * abs2(g[cells.na[k]] * conj(g[cells.nb[k]]))
+                D += p
+                B[axes(sys.J, 2), j] .+= p .* (sys.J[cells.na[k], :] .+ σ .* sys.J[cells.nb[k], :])
+            end
+            D′ = D + cells.λ[j]
+            κ[j] = abs2(S[j]) / D′ + (σ > 0 && cells.λ[j] > 0 ? 4 / D′^2 : 0.0)
         end
-        live = D .> 0
-        A = Matrix(sys.layout.K) - B[:, live] * Diagonal(1 ./ D[live]) * B[:, live]'
+        A = Matrix(sys.layout.K) - B * Diagonal(κ) * B'
         joint = FRa._joint_curvature!(sys, profile, ctx.hpos)
         @test joint.logdet ≈ logdet(A) rtol = 1.0e-10
         Σ, Ainv = joint.inverse(), inv(A)
