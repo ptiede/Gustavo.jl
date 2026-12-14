@@ -33,7 +33,7 @@ fits must have an entry. `P = 0` takes that source term as zero, so its data
 do not inform the gains.
 
 The variances must be on the scale of the weights, which must be inverse
-variances of each visibility component ([`weight_scales`](@ref)). A weak source
+variances of each visibility component ([`weight_scales`](@ref Gustavo.weight_scales)). A weak source
 term then pulls on the gains in proportion to its expected signal-to-noise
 ratio, where a free one pulls as much as a strong one.
 """
@@ -98,7 +98,7 @@ frequency-averaged visibilities per AP `y = r/w` that the adhoc stage fits:
 `x = mean(|y|² − 2/w)` over the APs with weight, an unbiased estimate of the
 scan's `|S|²` whatever the phases do, and `v`, its variance
 `Σ ((2/w)² + 2|S|²·2/w)/n²` with `|S|²` at `max(x, 0)`. The weights must be
-inverse variances of each visibility component ([`weight_scales`](@ref)), and
+inverse variances of each visibility component ([`weight_scales`](@ref Gustavo.weight_scales)), and
 the data corrected as for the adhoc stage, so that frequency averaging is
 coherent.
 
