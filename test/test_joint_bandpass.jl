@@ -1383,7 +1383,7 @@ end
 # A toy joint problem over `nant` stations of one feed and `C` channels, every
 # baseline in `nscan` scans, each (scan, baseline) with its own source term:
 # the cells, the station-gain pairs, the true gains and the number of gains.
-function _toy_bandpass_cells(rng; nscan = 2, nant = 3, C = 6, noise = 0.3, precision = nothing)
+function _toy_bandpass_cells(rng; nscan = 2, nant = 3, C = 6, noise = 0.3, precision = nothing, marginal = true)
     bl = [(a, b) for a in 1:nant for b in (a + 1):nant]
     gain(a, c) = (a - 1) * C + c
     edge = zeros(Int32, nscan, length(bl), 1, C)
@@ -1401,7 +1401,7 @@ function _toy_bandpass_cells(rng; nscan = 2, nant = 3, C = 6, noise = 0.3, preci
         r[I] = w[I] * (gtrue[na] * S * conj(gtrue[nb]) + noise * complex(randn(rng), randn(rng)) / sqrt(w[I]))
     end
     λ = isnothing(precision) ? nothing : fill(precision, size(edge)[1:3])
-    return FP.BandpassCells(r, w, edge, gain_pairs; nchunks = 2, precision = λ), gain_pairs, gtrue, nant * C
+    return FP.BandpassCells(r, w, edge, gain_pairs; nchunks = 2, precision = λ, marginal), gain_pairs, gtrue, nant * C
 end
 
 # The Hessian of `f` at `x` by central differences.
@@ -1457,12 +1457,12 @@ end
     @test FP._profile_product!(zeros(n), x, g0, S, cells, 1, ex) ≈ FP._profile_product!(zeros(n), x, g0, S, one_chunk, 1, ex)
 end
 
-@testset "Bandpass: the objective's derivatives with the source terms integrated out" begin
+@testset "Bandpass: the objective's derivatives with the source terms $label" for (label, marginal) in (("integrated out", true), ("at their MAP", false))
     rng = MersenneTwister(13)
     ex = FP.SerialScheduler()
     # A prior variance of the order of the toy source terms' power, so the
     # prior terms and the log term are of the same order as the data's.
-    cells, gain_pairs, g0, n = _toy_bandpass_cells(rng; precision = 0.3)
+    cells, gain_pairs, g0, n = _toy_bandpass_cells(rng; precision = 0.3, marginal)
     ℓ0 = real.(log.(g0)) .+ 0.05 .* randn(rng, n)
     φ0 = angle.(g0) .+ 0.1 .* randn(rng, n)
     g = exp.(complex.(ℓ0, φ0))
@@ -1504,20 +1504,27 @@ end
     # with `λ′ = λ e^{2m}` and `m` the weighted mean log-amplitude of its cells.
     j = 1
     rngj = cells.ranges[j]
-    one = FP.BandpassCells(cells.r[rngj], cells.w[rngj], cells.e[rngj], cells.na[rngj], cells.nb[rngj], [1:length(rngj)], [cells.λ[j]], [1:1])
+    one = FP.BandpassCells(cells.r[rngj], cells.w[rngj], cells.e[rngj], cells.na[rngj], cells.nb[rngj], [1:length(rngj)], [cells.λ[j]], [1:1]; marginal)
     m = sum(k -> one.w[k] * log(abs(g[one.na[k]] * g[one.nb[k]])), eachindex(one.w)) / sum(one.w)
     λ = cells.λ[j] * exp(2m)
     χ2(s) = sum(k -> abs2(one.r[k] - one.w[k] * g[one.na[k]] * s * conj(g[one.nb[k]])) / one.w[k], eachindex(one.r))
     s0 = FP._source!(zeros(ComplexF64, 1), g, one, ex)[1]
-    h = 0.004
-    grid = -2.0:h:2.0
-    ref = χ2(s0) / 2
-    integral = sum(exp(-(χ2(s0 + complex(x, y)) / 2 - ref) - λ * abs2(s0 + complex(x, y)) / 2) for x in grid, y in grid) * h^2 * λ / 2π
-    @test FP._profiled_objective(g, one, ex) ≈ ref - log(integral) rtol = 1.0e-6
+    if marginal
+        h = 0.004
+        grid = -2.0:h:2.0
+        ref = χ2(s0) / 2
+        integral = sum(exp(-(χ2(s0 + complex(x, y)) / 2 - ref) - λ * abs2(s0 + complex(x, y)) / 2) for x in grid, y in grid) * h^2 * λ / 2π
+        @test FP._profiled_objective(g, one, ex) ≈ ref - log(integral) rtol = 1.0e-6
+    else
+        # At the maximum a posteriori: the least of `χ²/2 + λ′|S|²/2`.
+        posterior(s) = χ2(s) / 2 + λ * abs2(s) / 2
+        @test FP._profiled_objective(g, one, ex) ≈ posterior(s0) rtol = 1.0e-12
+        @test all(d -> posterior(s0 + d) > posterior(s0), (1.0e-3, -1.0e-3, 1.0e-3im, -1.0e-3im))
+    end
 
     # A zero prior variance takes the source term as zero: its data are the χ²
     # of the visibilities alone and do not depend on the gains.
-    zero_power = FP.BandpassCells(cells.r, cells.w, cells.e, cells.na, cells.nb, cells.ranges, fill(Inf, length(cells.ranges)), cells.chunks)
+    zero_power = FP.BandpassCells(cells.r, cells.w, cells.e, cells.na, cells.nb, cells.ranges, fill(Inf, length(cells.ranges)), cells.chunks; marginal)
     @test FP._profiled_objective(g, zero_power, ex) ≈ sum(abs2.(cells.r) ./ cells.w) / 2
     @test all(iszero, FP._source!(zeros(ComplexF64, length(cells.ranges)), g, zero_power, ex))
     @test all(iszero, FP._profile_product!(zeros(n), randn(rng, n), g, zeros(ComplexF64, length(cells.ranges)), zero_power, 1, ex))

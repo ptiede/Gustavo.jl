@@ -332,10 +332,12 @@ power_table(r, P) = Dict(
     @test_throws "no entry for S1–S2, feed pair (1, 2)" FRa.solve_adhoc(r, w, names; source = ConstantSource(partial), strategy, field = "SRC", kw...)
     @test_throws "finite and ≥ 0" ConstantSource(power_table(r, _ -> -1.0))
 
-    # Marginalizing needs a prior, and a prior is only marginalized.
-    @test_throws "MarginalizeSource needs a prior" Adhoc(; strategy)
-    @test_throws "MAPSource does not support a prior" Adhoc(; source)
-    @test_throws "MarginalizeSource needs a prior" FRa.solve_adhoc(r, w, names; strategy, kw...)
+    # At their maximum a posteriori under the same prior, too.
+    at_map = FRa.solve_adhoc(r, w, names; source, strategy = MAPSource(), field = "SRC", kw...)
+    @test maximum(abs, parent(at_map.phase) .- parent(profiled.phase)) < 1.0e-3
+
+    @test_throws "MarginalizeSource without a prior on the source terms is not implemented" Adhoc(; strategy)
+    @test_throws "MarginalizeSource without a prior on the source terms is not implemented" FRa.solve_adhoc(r, w, names; strategy, kw...)
 end
 
 @testset "source_power" begin
@@ -364,8 +366,9 @@ end
     @test all(<(0.05), source_power(silent)["SRC"])
 end
 
-@testset "the hyperparameter fit's gradient is its Laplace evidence's, source terms $label" for (label, power) in (
-        ("profiled", nothing), ("integrated out", fp -> fp[1] == fp[2] ? 0.5 : 0.01),
+@testset "the hyperparameter fit's gradient is its Laplace evidence's, source terms $label" for (label, power, marginal) in (
+        ("profiled", nothing, false), ("integrated out", fp -> fp[1] == fp[2] ? 0.5 : 0.01, true),
+        ("at their MAP under a prior", fp -> fp[1] == fp[2] ? 0.5 : 0.01, false),
     )
     rng = Xoshiro(31)
     nant, nap = 4, 30
@@ -388,7 +391,7 @@ end
     (; ctx, priors, x) = FRa._joint_setup(
         (; phase = [blocks.phase], logamp = [blocks.logamp]), (; r, w), geom;
         cover = [(t, 1) for _ in 1:1, t in eachindex(times)], max_iterations = 200, tolerance, linsolve, executor = SerialScheduler(),
-        precision,
+        precision, marginal,
     )
     est = FRa._estimated(ctx)
     ψ = FRa._log_hyper_vector(priors, ctx, est)
@@ -413,8 +416,8 @@ end
         (; g, S, cells, σ) = profile
         n = size(sys.layout.K, 1)
         # `K` less the elimination of each `S` and, on the log-amplitudes of a
-        # source term integrated out, its log term's rank-one part: `κ q qᵀ`
-        # with `κ = |S|²/D′ + 4/D′²`, `D′ = Σ p + λ′`; there the prior is on
+        # source term with a prior, `κ q qᵀ` with `κ = |S|²/D′`, plus the log
+        # term's `4/D′²` where integrated out, `D′ = Σ p + λ′`; the prior is on
         # `e^m S`, `m` the weighted mean of the cells' log-amplitudes, so
         # `λ′ = λe^{2m}`, `q = p + λ′ω` with `ω` the cells' shares of the
         # weight, and `κλ′D′ ωωᵀ` is added back.
@@ -436,7 +439,7 @@ end
                 Bω[axes(sys.J, 2), j] .+= ω .* e
             end
             D′ = D + λ
-            κ[j] = abs2(S[j]) / D′ + (relative ? 4 / D′^2 : 0.0)
+            κ[j] = abs2(S[j]) / D′ + (relative && marginal ? 4 / D′^2 : 0.0)
             β[j] = relative ? κ[j] * λ * D′ : 0.0
         end
         A = Matrix(sys.layout.K) - B * Diagonal(κ) * B' + Bω * Diagonal(β) * Bω'

@@ -40,7 +40,7 @@ function solve_joint_bandpass!(
     r, w = _reduce_all_scans(scans, cells; eltype)
     cover = [(sc.ti, first(chans)) for sc in scans, chans in cells]
     precision = _source_precision(source, strategy, (sc.source for sc in scans), w)
-    fits = solve_joint_gains!(components, (; r, w), geom; cover, precision, kw...)
+    fits = solve_joint_gains!(components, (; r, w), geom; cover, precision, marginal = _marginalizes(strategy), kw...)
     (; sg) = fits.gains
     status = (;
         phase = _window_status(components.phase, sg.params.phase, sg.J.phase, fits.gains.phase, geom, flat_span),

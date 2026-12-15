@@ -98,8 +98,11 @@ _by_channel(p) = permutedims(dropdims(parent(p); dims = 1), (2, 1, 3, 4))
         end
         other = ConstantSource(Dict("OTHER" => only(values(power))))
         @test_throws "no entry for source" fit(Bandpass(; model = _bandpass_model(), gauge = PinAntenna(1), source = other, strategy), data)
-        @test_throws "MAPSource does not support a prior" Bandpass(; model = _bandpass_model(), source = ConstantSource(power))
-        @test_throws "MarginalizeSource needs a prior" Bandpass(; model = _bandpass_model(), strategy)
+        # At their maximum a posteriori under the prior, too.
+        bp_map = fit(Bandpass(; model = _bandpass_model(), gauge = PinAntenna(1), source = ConstantSource(power), strategy = MAPSource()), data)
+        @test maximum(abs, _bp_phase(bp_map) .- _bp_phase(bp_n)) < 1.0e-3
+        @test maximum(abs, _bp_amp(bp_map) .- _bp_amp(bp_n)) < 1.0e-2
+        @test_throws "MarginalizeSource without a prior on the source terms is not implemented" Bandpass(; model = _bandpass_model(), strategy)
     end
 
     @testset "path selection" begin

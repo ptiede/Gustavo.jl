@@ -65,7 +65,9 @@ abstract type AbstractSourceStrategy end
     MAPSource()
 
 Each source term at its maximum a posteriori for any gains. For a source model
-without a prior, that is its best fit, so the source terms are profiled out.
+without a prior, that is its best fit, so the source terms are profiled out;
+with one, the prior pulls each toward zero, and adds its energy to the
+objective.
 """
 struct MAPSource <: AbstractSourceStrategy end
 
@@ -77,14 +79,16 @@ Each source term integrated out of the fit under its source model's prior.
 struct MarginalizeSource <: AbstractSourceStrategy end
 
 # Whether a solve can remove the source terms of `source` by `strategy`.
-_check_source_strategy(::ConstantSource{Nothing}, ::MAPSource) = nothing
-_check_source_strategy(::ConstantSource{<:AbstractDict}, ::MarginalizeSource) = nothing
+_check_source_strategy(::AbstractSourceModel, ::AbstractSourceStrategy) = nothing
 _check_source_strategy(::ConstantSource{Nothing}, ::MarginalizeSource) = throw(
-    ArgumentError("MarginalizeSource needs a prior on the source terms: give ConstantSource the source power"),
+    ArgumentError(
+        "MarginalizeSource without a prior on the source terms is not implemented: give ConstantSource " *
+            "the source power, or use MAPSource to profile them out",
+    ),
 )
-_check_source_strategy(::ConstantSource{<:AbstractDict}, ::MAPSource) = throw(
-    ArgumentError("MAPSource does not support a prior on the source terms: use MarginalizeSource, or ConstantSource() to profile them out"),
-)
+
+_marginalizes(::MAPSource) = false
+_marginalizes(::MarginalizeSource) = true
 
 # The prior precision `λ = 1/P` of each source term of the data weights `w`,
 # over `w`'s `(Scan, AntennaPair, FeedPair)`, with `fields[i]` the source of

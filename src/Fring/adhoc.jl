@@ -132,7 +132,7 @@ function _solve_adhoc!(
     amp = !isnothing(blocks.logamp)
     fits = solve_joint_gains!(
         (; phase = [blocks.phase], logamp = amp ? [blocks.logamp] : typeof(blocks.phase)[]), (; r, w), geom;
-        cover = [(t, 1) for _ in 1:1, t in ti], gauge, tolerance, precision, kw...,
+        cover = [(t, 1) for _ in 1:1, t in ti], gauge, tolerance, precision, marginal = _marginalizes(strategy), kw...,
     )
     (; sg) = fits.gains
     return (;

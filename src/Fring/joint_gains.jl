@@ -13,7 +13,7 @@
 # gauge (`_meet_phase_gauge!`).
 
 """
-    solve_joint_gains!(components, data, geom::DataGeometry; cover, gauge, precision = nothing, kw...) -> NamedTuple
+    solve_joint_gains!(components, data, geom::DataGeometry; cover, gauge, precision = nothing, marginal = true, kw...) -> NamedTuple
 
 Fit the parameters of the fitted `components` (`(; phase, logamp)`, each a
 vector of components, each the station blocks [`antenna_blocks`](@ref)
@@ -32,10 +32,12 @@ axis.
 The model is `V = g_a·S·conj(g_b)` with `g = exp(ℓ + iφ)` the station gains and
 `S` per scan, station pair and feed pair. `precision`, over `data`'s `(Scan,
 AntennaPair, FeedPair)`, is each `S`'s prior precision `λ`: where it is `0`, or
-without `precision`, `S` is profiled out; where it is positive, `S` is
-integrated out under a complex Gaussian prior of variance `1/λ` per real part,
-in the units of the visibilities `r/w`, which needs `w` to be the inverse
-variance of each real part. `Inf` takes that `S` as zero. The start estimates
+without `precision`, `S` is profiled out; where it is positive, `S` has a
+complex Gaussian prior of variance `1/λ` per real part at the mean gain
+amplitude of its cells, in the units of the visibilities `r/w`, which needs `w`
+to be the inverse variance of each real part. `marginal` integrates such an `S`
+out; without it, `S` is at its maximum a posteriori. `Inf` takes that `S` as
+zero. The start estimates
 the station gains alone (rounds of each gain's estimate given the others), puts
 each phase chain on its most probable 2π branches (a sample that several
 station gains share, as a per-scan component splits them, at their mean), and
@@ -64,10 +66,10 @@ function solve_joint_gains!(
         components, data, geom::DataGeometry;
         cover, gauge::AbstractGauge, max_iterations::Integer = 200, max_hyper_iterations::Integer = 100,
         tolerance::Real = 0.01, hyper_tolerance::Real = 5.0, linsolve = LinearSolve.KrylovJL_CG(; linesearch = true),
-        hyper_optimizer = LBFGSB(m = 20), executor = SerialScheduler(), precision = nothing,
+        hyper_optimizer = LBFGSB(m = 20), executor = SerialScheduler(), precision = nothing, marginal::Bool = true,
     )
     (; ctx, priors, x, solved, sg, parts, hasdata, weight, observables) =
-        _joint_setup(components, data, geom; cover, max_iterations, tolerance, linsolve, executor, precision)
+        _joint_setup(components, data, geom; cover, max_iterations, tolerance, linsolve, executor, precision, marginal)
     (; cells, fitted, tracks, params) = ctx
     hyper_converged, hyper_remaining = true, 0.0
     if !isempty(_estimated(ctx))
@@ -146,12 +148,12 @@ end
 # branches, the seeded priors and the parameters nearest the estimates under
 # them), the solve's fixed structure `ctx` and buffers, and the MAP at the
 # seeded priors, `x` its station-gain values and `solved` its report.
-function _joint_setup(components, data, geom::DataGeometry; cover, max_iterations, tolerance, linsolve, executor, precision = nothing)
+function _joint_setup(components, data, geom::DataGeometry; cover, max_iterations, tolerance, linsolve, executor, precision = nothing, marginal::Bool = true)
     (; r, w) = data
     sg = StationGains(components, length(geom.antennas), geom.nfeed, cover)
     ngains = length(sg.at)
     edge, gain_pairs = _gain_edges(r, sg.index, geom.antennas)
-    cells = BandpassCells(r, w, edge, gain_pairs; nchunks = max_tasks(executor), precision)
+    cells = BandpassCells(r, w, edge, gain_pairs; nchunks = max_tasks(executor), precision, marginal)
     hasdata = falses(ngains)
     foreach(k -> hasdata[cells.na[k]] = hasdata[cells.nb[k]] = true, eachindex(cells.na))
     any(hasdata) || throw(ArgumentError("solve_joint_gains!: no station gain has data to fit."))
