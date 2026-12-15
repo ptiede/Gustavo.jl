@@ -3,21 +3,30 @@
 # The per-scan source term `S_J` of each (scan, station pair, feed pair) `J`
 # carries a prior precision `λ_J` (`BandpassCells`). With `λ_J = 0` it is
 # profiled out. With `λ_J > 0` it is integrated out under a complex Gaussian
-# prior of variance `1/λ_J` per real part, which adds `λ|S|²/2` and
-# `log(1 + D/λ)` to the objective (`D = Σ_c w|g_a g_b|²`): the negative log
-# marginal likelihood. Either way, at any gains `S` sits at its closed-form
-# optimum `N/(D + λ)`, so the objective is a function of the gains alone, plus
-# the prior energy. Its gradient is the held-`S` gradient at `S*`, since the
-# optimum is stationary in `S`, plus the log term's on the log-amplitudes. Its
-# Hessian is the held-`S` Gauss–Newton curvature `H`, which is sparse, plus a
-# correction of rank at most three per `J` and observable
-# (`_profile_product!`); where the model fits the data that correction is the
-# Schur complement of `S`, `−Σ_J q qᵀ/(q_J + λ|S|²)` over the cell weights
-# `q_c = w|m_c|²` (`_gauss_newton_product!`). The log term adds `4p_c/(D + λ)`
-# to the log-amplitude curvature of each cell, kept in `H`, and
-# `−4ppᵀ/(D + λ)²` per `J`, kept in the correction. Phase and log-amplitude
-# stay decoupled. The Hessian is dense across frequency, so each step is solved
-# by preconditioned conjugate gradients, its products one pass over the cells.
+# prior on `T_J = e^{m_J} S_J` of variance `1/λ_J` per real part, `m_J` the
+# weighted mean `Σ_c ω_c (ℓ_a + ℓ_b)` of the log-amplitudes its cells see
+# (`ω_c = w_c / Σ_J w`): on `S_J`, a prior of precision `λ′_J = λ_J e^{2m_J}`
+# (`_relative_precision`). That adds `λ′|S|²/2` and `log(1 + D/λ′)` to the
+# objective (`D = Σ_c w|g_a g_b|²`): the negative log marginal likelihood. A
+# constant on a station's log-amplitude over a `J`'s cells, which `S_J`
+# absorbs, moves `m_J` with `D` and leaves the objective unchanged, as for a
+# profiled term; a prior on `S_J` itself would set it. Either way, at any gains
+# `S` sits at its closed-form optimum `N/(D + λ′)`, so the objective is a
+# function of the gains alone, plus the prior energy. As a function of the
+# log-amplitudes `ρ_c = ℓ_a + ℓ_b` it is the one with a fixed `λ′` at `Πρ`,
+# `Π = I − 1ωᵀ` per `J`, so its log-amplitude derivatives are those at fixed
+# `λ′` with `Π` applied to each `J`'s cells (`Πᵀ` on the output side). Its
+# gradient is the held-`S` gradient at `S*`, since the optimum is stationary in
+# `S`, plus the log term's on the log-amplitudes, projected. Its Hessian is the
+# held-`S` Gauss–Newton curvature `H`, which is sparse, plus a correction per
+# `J` and observable (`_profile_product!`); where the model fits the data that
+# correction is the Schur complement of `S`, `−Σ_J q qᵀ/(q_J + λ′|S|²)` over
+# the cell weights `q_c = w|m_c|²` (`_gauss_newton_product!`). The log term
+# adds `4p_c/(D + λ′)` to the log-amplitude curvature of each cell, kept in
+# `H`, and `−4ppᵀ/(D + λ′)²` per `J`, kept in the correction, as does the
+# projection on the log-amplitudes. Phase and log-amplitude stay decoupled.
+# The Hessian is dense across frequency, so each step is solved by
+# preconditioned conjugate gradients, its products one pass over the cells.
 #
 # The Gauss–Newton form overstates the curvature where the data are weak: there
 # `|S*|²` holds the noise as well as the signal, while the profiled χ² is nearly
@@ -29,15 +38,17 @@
 
 The correlations of a joint bandpass solve that carry data, grouped by their
 (scan, station pair, feed pair) `J`: per cell the summed visibility `r`, weight
-`w`, station-gain pair `e` (an index into `gain_pairs`) and its two station
-gains `na`, `nb`; per `J` its cells `ranges[j]` and the prior precision `λ[j]`
-of its source term; and the `J`s in `nchunks` contiguous `chunks` of about
-equal size, the units the passes over the cells are split into.
+`w`, station-gain pair `e` (an index into `gain_pairs`), its two station gains
+`na`, `nb` and its share `ω` of its `J`'s weight; per `J` its cells
+`ranges[j]` and the prior precision `λ[j]` of its source term; and the `J`s in
+`nchunks` contiguous `chunks` of about equal size, the units the passes over
+the cells are split into.
 
 `precision`, over the first three dimensions of `edge`, gives each `J`'s `λ`:
 `0` profiles its source term out, a positive value (`Inf` included) integrates
-it out under a Gaussian prior of variance `1/λ` per real part. Without it,
-every source term is profiled out.
+it out under a Gaussian prior of variance `1/λ` per real part on the source
+term at the mean gain amplitude of its cells. Without it, every source term is
+profiled out.
 """
 struct BandpassCells{R <: AbstractVector, W <: AbstractVector, I <: AbstractVector{Int32}, U <: AbstractVector{UnitRange{Int}}}
     r::R
@@ -45,9 +56,19 @@ struct BandpassCells{R <: AbstractVector, W <: AbstractVector, I <: AbstractVect
     e::I
     na::I
     nb::I
+    ω::Vector{Float64}
     ranges::U
     λ::Vector{Float64}
     chunks::Vector{UnitRange{Int}}
+end
+
+function BandpassCells(r, w, e, na, nb, ranges, λ, chunks)
+    ω = zeros(length(w))
+    for rng in ranges
+        total = sum(view(w, rng))
+        ω[rng] .= view(w, rng) ./ total
+    end
+    return BandpassCells(r, w, e, na, nb, ω, ranges, λ, chunks)
 end
 
 function BandpassCells(r, w, edge, gain_pairs; nchunks::Integer, precision = nothing)
@@ -75,6 +96,19 @@ function BandpassCells(r, w, edge, gain_pairs; nchunks::Integer, precision = not
         push!(λ, λJ)
     end
     return BandpassCells(rs, ws, es, na, nb, ranges, λ, _balanced_chunks(ranges, nchunks))
+end
+
+# The precision `λ′ = λ e^{2m}` of the source term of `J` on `S_J` at the
+# station gains `g`, `m` the weighted mean of its cells' `log|g_a g_b|`; `0`
+# and `Inf` as they are.
+function _relative_precision(g, cells::BandpassCells, j)
+    λ = cells.λ[j]
+    (iszero(λ) || isinf(λ)) && return λ
+    m2 = 0.0
+    for k in cells.ranges[j]
+        m2 += cells.ω[k] * log(abs2(g[cells.na[k]]) * abs2(g[cells.nb[k]]))
+    end
+    return λ * exp(m2)
 end
 
 # `1:length(ranges)` in at most `n` contiguous chunks holding about equal numbers
@@ -123,12 +157,13 @@ function _reduce_chunks!(f!, outs::NTuple{N, Any}, acc::ChunkAccumulators{<:NTup
 end
 
 # `S` (one entry per `J` of `cells`) at its optimum for the station gains `g`:
-# `N/(D + λ)`, with `N = Σ conj(u_c)·r_c` and `D = Σ w_c|u_c|²`.
+# `N/(D + λ′)`, with `N = Σ conj(u_c)·r_c`, `D = Σ w_c|u_c|²` and `λ′` the
+# precision on `S` (`_relative_precision`).
 function _source!(S, g, cells::BandpassCells, executor)
     (; r, w, na, nb) = cells
     tforeach(cells.chunks; scheduler = executor) do js
         for j in js
-            num, den = zero(ComplexF64), cells.λ[j]
+            num, den = zero(ComplexF64), _relative_precision(g, cells, j)
             for k in cells.ranges[j]
                 u = g[na[k]] * conj(g[nb[k]])
                 num += conj(u) * r[k]
@@ -141,14 +176,14 @@ function _source!(S, g, cells::BandpassCells, executor)
 end
 
 # The objective of the source terms at the station gains `g`: χ²/2 with each
-# `S_J` at its optimum, plus `λ|S|²/2 + log(1 + D/λ)` for each `J` integrated
+# `S_J` at its optimum, plus `λ′|S|²/2 + log(1 + D/λ′)` for each `J` integrated
 # out (`λ > 0`).
 function _profiled_objective(g, cells::BandpassCells, executor)
     (; r, w, na, nb) = cells
     parts = tmap(cells.chunks; scheduler = executor) do js
         out = 0.0
         for j in js
-            rng, λ = cells.ranges[j], cells.λ[j]
+            rng, λ = cells.ranges[j], _relative_precision(g, cells, j)
             num, den = zero(ComplexF64), 0.0
             for k in rng
                 u = g[na[k]] * conj(g[nb[k]])
@@ -169,26 +204,31 @@ function _profiled_objective(g, cells::BandpassCells, executor)
     return sum(parts)
 end
 
-# For each `J` integrated out (`λ > 0`), the term `log(1 + D/λ)` of the
-# objective over the log-amplitudes, `D = Σ_c p_c` with `p_c = w_c|u_c|²`:
-# its gradient, `2p_c/(D + λ)` at both station gains of each cell, added into
-# `grad`, and the diagonal part of its Hessian, `4p_c/(D + λ)` on each cell's
-# `ℓ_a + ℓ_b`, added into `q` per station-gain pair. The rest of its Hessian,
-# `−4ppᵀ/(D + λ)²`, is the profile products'.
-function _level_terms!(grad, q, g, cells::BandpassCells)
-    (; w, e, na, nb) = cells
+# For each `J` integrated out with a finite `λ′` (`λ > 0`), the log-amplitude
+# gradient of its prior terms, added into `grad`: the log term's `2p_c/D′` at
+# both station gains of each cell, `p_c = w_c|u_c|²`, `D′ = D + λ′`, less each
+# cell's share `ω_c` of the force `2D/D′ − λ′|S|²` on the `J`'s mean
+# log-amplitude, which with the held-`S` gradient sums to zero over the `J`;
+# and the diagonal part of the log term's Hessian, `4p_c/D′` on each cell's
+# `ℓ_a + ℓ_b`, added into `q` per station-gain pair. The rest of the Hessian is
+# the profile products'.
+function _level_terms!(grad, q, g, S, cells::BandpassCells)
+    (; w, e, na, nb, ω) = cells
     for (j, rng) in pairs(cells.ranges)
-        λ = cells.λ[j]
-        λ > 0 || continue
+        λ = _relative_precision(g, cells, j)
+        (λ > 0 && isfinite(λ)) || continue
         D = 0.0
         for k in rng
             D += w[k] * abs2(g[na[k]] * conj(g[nb[k]]))
         end
+        D′ = D + λ
+        force = 2D / D′ - λ * abs2(S[j])
         for k in rng
             p = w[k] * abs2(g[na[k]] * conj(g[nb[k]]))
-            grad[na[k]] += 2p / (D + λ)
-            grad[nb[k]] += 2p / (D + λ)
-            q[e[k]] += 4p / (D + λ)
+            gk = 2p / D′ - ω[k] * force
+            grad[na[k]] += gk
+            grad[nb[k]] += gk
+            q[e[k]] += 4p / D′
         end
     end
     return grad, q
@@ -208,7 +248,8 @@ function _profiled_chi2(g, cells::BandpassCells, executor)
                 num += conj(u) * r[k]
                 den += w[k] * abs2(u)
             end
-            s = den + cells.λ[j] > 0 ? num / (den + cells.λ[j]) : zero(ComplexF64)
+            λ = _relative_precision(g, cells, j)
+            s = den + λ > 0 ? num / (den + λ) : zero(ComplexF64)
             for k in rng
                 out += abs2(r[k] - w[k] * g[na[k]] * s * conj(g[nb[k]])) / w[k]
             end
@@ -258,36 +299,50 @@ end
 # `ys = (Δ − L)·xs` over station-gain vectors for one observable (`σ = −1`
 # phase, `+1` log-amplitude): the exact Hessian of the profiled objective less
 # the held-`S` Gauss–Newton curvature `H` (`_data_curvature!`). Per `J`, with
-# `z_c = conj(u_c)·r_c`, `p_c = w_c|u_c|²`, `D = Σ p_c`, `D′ = D + λ` and
+# `z_c = conj(u_c)·r_c`, `p_c = w_c|u_c|²`, `D = Σ p_c`, `D′ = D + λ′` and
 # `S = Σ z_c / D′`, the phase Hessian is `diag(Re(S̄z_c)) − Re(z zᴴ)/D′` and
-# the log-amplitude Hessian `diag(2|S|²p_c − Re(S̄z_c)) − Re(z zᴴ)/D′ +
-# 2(t pᵀ + p tᵀ)/D′ − 4|S|²ppᵀ/D′`, with `t = Re(S̄z)`, plus the log term's
-# `diag(4p_c/D′) − 4ppᵀ/D′²` where `λ > 0`, over each cell's `x_a + σ·x_b`;
-# `H` is `diag(|S|²p_c)` plus, on the log-amplitudes, that `diag(4p_c/D′)`.
+# the log-amplitude Hessian at a fixed `λ′` is `diag(2|S|²p_c − Re(S̄z_c)) −
+# Re(z zᴴ)/D′ + 2(t pᵀ + p tᵀ)/D′ − 4|S|²ppᵀ/D′`, with `t = Re(S̄z)`, plus the
+# log term's `diag(4p_c/D′) − 4ppᵀ/D′²` where `λ > 0`, over each cell's
+# `x_a + σ·x_b`; `H` is `diag(|S|²p_c)` plus, on the log-amplitudes, that
+# `diag(4p_c/D′)`, `diag(a p_c)` with `a = |S|² + 4/D′`. Where `λ′` is positive
+# and finite the log-amplitude Hessian is that at a fixed `λ′` within `Πᵀ⋯Π`,
+# `Π = I − 1ωᵀ` over the `J`'s cells, so the correction is `Πᵀ(H + C)Π − H`
+# with `C` the correction at a fixed `λ′`: `ΠᵀCΠ − a(pωᵀ + ωpᵀ) + aD ωωᵀ`.
 function _profile_product!(ys, xs, g, S, cells::BandpassCells, σ, executor, acc = ChunkAccumulators(cells, ys))
-    (; r, w, na, nb) = cells
+    (; r, w, na, nb, ω) = cells
     _reduce_chunks!((ys,), acc, cells, executor) do (y,), js
         for j in js
             rng = cells.ranges[j]
             s = S[j]
             s2 = abs2(s)
-            D = T1 = T2 = T3 = 0.0
+            λ = _relative_precision(g, cells, j)
+            project = σ > 0 && λ > 0 && isfinite(λ)
+            x̄ = P = 0.0
+            if project
+                for k in rng
+                    xc = xs[na[k]] + xs[nb[k]]
+                    x̄ += ω[k] * xc
+                    P += w[k] * abs2(g[na[k]] * conj(g[nb[k]])) * xc
+                end
+            end
+            D = T1 = T2 = T3 = η = 0.0
             for k in rng
                 a, b = na[k], nb[k]
                 u = g[a] * conj(g[b])
                 z = conj(u) * r[k]
                 p = w[k] * abs2(u)
                 D += p
-                xc = xs[a] + σ * xs[b]
+                xc = xs[a] + σ * xs[b] - x̄
                 T1 += real(z) * xc
                 T2 += imag(z) * xc
                 T3 += p * xc
                 δ = σ * (real(conj(s) * z) - s2 * p)
                 y[a] -= δ * xc
                 y[b] -= σ * δ * xc
+                η -= δ * xc
             end
             D > 0 || continue
-            λ = cells.λ[j]
             D′ = D + λ
             Tt = real(s) * T1 + imag(s) * T2
             for k in rng
@@ -303,6 +358,15 @@ function _profile_product!(ys, xs, g, S, cells::BandpassCells, σ, executor, acc
                 coef /= D′
                 y[a] += coef
                 y[b] += σ * coef
+                η += coef
+            end
+            project || continue
+            ah = s2 + 4 / D′
+            for k in rng
+                p = w[k] * abs2(g[na[k]] * conj(g[nb[k]]))
+                extra = -ω[k] * η + ah * (D * ω[k] * x̄ - p * x̄ - ω[k] * P)
+                y[na[k]] += extra
+                y[nb[k]] += extra
             end
         end
     end
@@ -311,18 +375,29 @@ end
 
 # `(Δ − L)·x` over both observables at once (`_profile_product!`), with the
 # Hessian's cross block between them: in each cell's `ρ_c = ℓ_a + ℓ_b` and
-# `θ_c = φ_a − φ_b`, `∂²/∂ρ_c∂θ_d` of the profiled objective is
+# `θ_c = φ_a − φ_b`, `∂²/∂ρ_c∂θ_d` of the profiled objective at a fixed `λ′` is
 # `−Im(z̄_c z_d)/D′ − δ_cd·Im(S̄z_c) + 2p_c·Im(S̄z_d)/D′`, which vanishes where
-# the model fits the data. Writes `yφ` and `yℓ` from the station-gain vectors `xφ`
-# and `xℓ`.
+# the model fits the data. Where `λ′` is positive and finite the log-amplitude
+# side is projected as in `_profile_product!`. Writes `yφ` and `yℓ` from the
+# station-gain vectors `xφ` and `xℓ`.
 function _joint_profile_product!(yφ, yℓ, xφ, xℓ, g, S, cells::BandpassCells, executor, acc = ChunkAccumulators(cells, yφ, yℓ))
-    (; r, w, na, nb) = cells
+    (; r, w, na, nb, ω) = cells
     _reduce_chunks!((yφ, yℓ), acc, cells, executor) do (φy, ℓy), js
         for j in js
             rng = cells.ranges[j]
             s = S[j]
             s2 = abs2(s)
-            D = Rθ = Iθ = Rρ = Iρ = Pρ = 0.0
+            λ = _relative_precision(g, cells, j)
+            project = λ > 0 && isfinite(λ)
+            ρ̄ = P = 0.0
+            if project
+                for k in rng
+                    ρ = xℓ[na[k]] + xℓ[nb[k]]
+                    ρ̄ += ω[k] * ρ
+                    P += w[k] * abs2(g[na[k]] * conj(g[nb[k]])) * ρ
+                end
+            end
+            D = Rθ = Iθ = Rρ = Iρ = Pρ = η = 0.0
             for k in rng
                 a, b = na[k], nb[k]
                 u = g[a] * conj(g[b])
@@ -330,7 +405,7 @@ function _joint_profile_product!(yφ, yℓ, xφ, xℓ, g, S, cells::BandpassCell
                 p = w[k] * abs2(u)
                 D += p
                 θ = xφ[a] - xφ[b]
-                ρ = xℓ[a] + xℓ[b]
+                ρ = xℓ[a] + xℓ[b] - ρ̄
                 Rθ += real(z) * θ
                 Iθ += imag(z) * θ
                 Rρ += real(z) * ρ
@@ -344,9 +419,9 @@ function _joint_profile_product!(yφ, yℓ, xφ, xℓ, g, S, cells::BandpassCell
                 φy[b] -= yθ
                 ℓy[a] += yρ
                 ℓy[b] += yρ
+                η += yρ
             end
             D > 0 || continue
-            λ = cells.λ[j]
             D′ = D + λ
             Tρ = real(s) * Rρ + imag(s) * Iρ
             for k in rng
@@ -364,6 +439,15 @@ function _joint_profile_product!(yφ, yℓ, xφ, xℓ, g, S, cells::BandpassCell
                 φy[b] -= yθ / D′
                 ℓy[a] += yρ / D′
                 ℓy[b] += yρ / D′
+                η += yρ / D′
+            end
+            project || continue
+            ah = s2 + 4 / D′
+            for k in rng
+                p = w[k] * abs2(g[na[k]] * conj(g[nb[k]]))
+                extra = -ω[k] * η + ah * (D * ω[k] * ρ̄ - p * ρ̄ - ω[k] * P)
+                ℓy[na[k]] += extra
+                ℓy[nb[k]] += extra
             end
         end
     end
@@ -371,27 +455,34 @@ function _joint_profile_product!(yφ, yℓ, xφ, xℓ, g, S, cells::BandpassCell
 end
 
 # `ys = −Σ_J κ_J p (pᵀ xs)`, the Gauss–Newton form of `_profile_product!`, with
-# `p_c = w|u_c|²`, `D′ = Σ_c p_c + λ` and `κ_J = |S|²/D′`, plus `4/D′²` on the
+# `p_c = w|u_c|²`, `D′ = Σ_c p_c + λ′` and `κ_J = |S|²/D′`, plus `4/D′²` on the
 # log-amplitudes where `λ > 0`: the Schur complement of `S`, which is the
 # profile's correction wherever the model fits the data, and the log term's
-# rank-one part.
+# rank-one part. Where `λ′` is positive and finite, the log-amplitude
+# correction projected as in `_profile_product!` is
+# `−κ q qᵀ + κλ′D′ ωωᵀ` with `q = p + λ′ω`, since `|S|² + 4/D′ = κD′`.
 function _gauss_newton_product!(ys, xs, g, S, cells::BandpassCells, σ, executor, acc = ChunkAccumulators(cells, ys))
-    (; w, na, nb) = cells
+    (; w, na, nb, ω) = cells
     _reduce_chunks!((ys,), acc, cells, executor) do (y,), js
         for j in js
-            rng, λ = cells.ranges[j], cells.λ[j]
-            D = t = 0.0
+            rng = cells.ranges[j]
+            λ = _relative_precision(g, cells, j)
+            project = σ > 0 && λ > 0 && isfinite(λ)
+            D = t = tω = 0.0
             for k in rng
                 p = w[k] * abs2(g[na[k]]) * abs2(g[nb[k]])
+                xc = xs[na[k]] + σ * xs[nb[k]]
                 D += p
-                t += p * (xs[na[k]] + σ * xs[nb[k]])
+                t += (project ? p + λ * ω[k] : p) * xc
+                tω += ω[k] * xc
             end
             D > 0 || continue
             D′ = D + λ
             κ = abs2(S[j]) / D′ + (σ > 0 && λ > 0 ? 4 / D′^2 : 0.0)
             κ > 0 || continue
             for k in rng
-                pt = w[k] * abs2(g[na[k]]) * abs2(g[nb[k]]) * κ * t
+                p = w[k] * abs2(g[na[k]]) * abs2(g[nb[k]])
+                pt = project ? κ * ((p + λ * ω[k]) * t - λ * D′ * ω[k] * tω) : p * κ * t
                 y[na[k]] -= pt
                 y[nb[k]] -= σ * pt
             end
@@ -732,7 +823,7 @@ function _profiled_systems(x, ctx, priors; exact)
     b = (; phase = map!(imag, buffers.b.phase, lin.c), amp = map!(real, buffers.b.amp, lin.c))
     qℓ = lin.q
     if fitted.amp && any(>(0), cells.λ)
-        grad, qℓ = _level_terms!(zeros(ctx.ngains), copy(lin.q), g, cells)
+        grad, qℓ = _level_terms!(zeros(ctx.ngains), copy(lin.q), g, S, cells)
         b.amp .-= grad
     end
     H = (; phase = _data_curvature!(ctx.Hφ, ctx.hpos, lin.q, -1), amp = _data_curvature!(ctx.Hℓ, ctx.hpos, qℓ, 1))
@@ -953,7 +1044,7 @@ function _hyper_objective(priors, x, ctx, solved, est; linsolve, abstol)
     end
     curvatures = (; phase = parts[1], amp = parts[2])
     L = -solved.objective
-    dΛdw = (; p = zeros(length(cells.w)), X = zeros(length(cells.ranges)), D = zeros(length(cells.ranges)))
+    dΛdw = (; p = zeros(length(cells.w)), X = zeros(length(cells.ranges)), D = zeros(length(cells.ranges)), λ = zeros(length(cells.ranges)))
     for c in curvatures
         isnothing(c) && continue
         L -= c.normalizer + c.logdet / 2
@@ -1030,24 +1121,27 @@ end
 # over each observable's station-gain values, `(; phase, amp)`, from its
 # gradient `dΛ` over the weights the curvature is built from
 # (`weight_gradient`): `dΛ.p` over each cell's `p_c = w_c|u_c|²`,
-# `u_c = g_a conj(g_b)`, and `dΛ.X`, `dΛ.D` over each `J`'s `X_J = |N_J|²` and
-# `D_J = Σ p_c`, with `N_J = Σ conj(u_c) r_c`. Over a cell's log-amplitudes
-# `∂p_c = 2p_c` and `∂X_J = 2Re(N̄_J z_c)`, and over its phases
-# `∂X_J = ±2Im(N̄_J z_c)`, `z_c = conj(u_c) r_c`.
+# `u_c = g_a conj(g_b)`, and `dΛ.X`, `dΛ.D`, `dΛ.λ` over each `J`'s
+# `X_J = |N_J|²`, `D_J = Σ p_c` and `λ′_J`, with `N_J = Σ conj(u_c) r_c`. Over a
+# cell's log-amplitudes `∂p_c = 2p_c`, `∂X_J = 2Re(N̄_J z_c)` and
+# `∂λ′_J = 2λ′_J ω_c`, and over its phases `∂X_J = ±2Im(N̄_J z_c)`,
+# `z_c = conj(u_c) r_c`.
 function _logdet_gain_gradient(cells::BandpassCells, systems, dΛ)
     (; g) = something(systems.phase, systems.amp).profile
-    (; r, w, na, nb) = cells
+    (; r, w, na, nb, ω) = cells
     dφ, dℓ = zeros(length(g)), zeros(length(g))
     for (j, rng) in pairs(cells.ranges)
         N = zero(ComplexF64)
         for k in rng
             N += conj(g[na[k]] * conj(g[nb[k]])) * r[k]
         end
+        λ = _relative_precision(g, cells, j)
+        dλ = λ > 0 && isfinite(λ) ? 2λ * dΛ.λ[j] : 0.0
         for k in rng
             a, b = na[k], nb[k]
             u = g[a] * conj(g[b])
             ζ = 2 * conj(N) * conj(u) * r[k]
-            ℓc = 2 * w[k] * abs2(u) * (dΛ.p[k] + dΛ.D[j]) + dΛ.X[j] * real(ζ)
+            ℓc = 2 * w[k] * abs2(u) * (dΛ.p[k] + dΛ.D[j]) + dΛ.X[j] * real(ζ) + ω[k] * dλ
             φc = dΛ.X[j] * imag(ζ)
             dℓ[a] += ℓc
             dℓ[b] += ℓc
@@ -1083,13 +1177,23 @@ end
 # largest eigenpairs `T ≈ U Θ Uᵀ` (`_top_eigenpairs`), the rest as zero:
 # `log det A = log det K + Σ log(1 − θ)`, `A⁻¹ = K⁻¹ + V (I − Θ)⁻¹ Vᵀ` with
 # `V = K⁻¹ B̃ U`, an error where `K` cannot be factored or a `θ` reaches 1.
+#
+# On the log-amplitudes of a `J` with a positive, finite `λ′` the projection
+# (`_gauss_newton_product!`) makes `B̃_J` carry `q_c = p_c + λ′ω_c` in place of
+# `p_c` and adds `B_ω B_ωᵀ`, `(B_ω)_J = Jᵀ Σ √(κλ′D′) ω_c (e_a + e_b)`. Then
+# `K₁ = K + B_ω B_ωᵀ` takes the place of `K`, with
+# `log det K₁ = log det K + log det(I + T_ω)`, `T_ω = B_ωᵀ K⁻¹ B_ω ≈ U_ω Θ_ω U_ωᵀ`
+# and `K₁⁻¹ = K⁻¹ − V_ω (I + Θ_ω)⁻¹ V_ωᵀ`, `V_ω = K⁻¹ B_ω U_ω`.
+#
 # Returns `logdet`; `inverse()`, the entries of `A⁻¹` on `K`'s pattern
 # (`SelectedInverse`), as a function of a pair of unknowns; and
 # `weight_gradient(Σ)`, from those entries the gradient of `log det A` over the
-# weights `(; p, X, D)` it is built from: with `a_c` the entry of `A⁻¹` on a
-# cell's `e_a + σ e_b`, `γ_c` that of `A⁻¹ B̃_J ≈ V (I − Θ)⁻¹ U_Jᵀ` and
-# `Ω_J = (U Θ (I − Θ)⁻¹ Uᵀ)_JJ ≈ B̃_Jᵀ A⁻¹ B̃_J`, `∂/∂p_c = δ a_c − 2√κ γ_c`, and
-# over `X` and `D`, `α ∂δ − Ω ∂κ/κ` with `α = Σ_c a_c p_c`.
+# weights `(; p, X, D, λ)` it is built from, `λ` each `J`'s `λ′`: with `a_c` the
+# entry of `A⁻¹` on a cell's `e_a + σ e_b`, `γ_c` that of `A⁻¹ B̃_J ≈
+# V (I − Θ)⁻¹ U_Jᵀ`, `Ω_J = (U Θ (I − Θ)⁻¹ Uᵀ)_JJ ≈ B̃_Jᵀ A⁻¹ B̃_J` and
+# `Ω^ω_J ≈ (B_ωᵀ A⁻¹ B_ω)_JJ`, `∂/∂p_c = δ a_c − 2√κ γ_c`, over `X` and `D`
+# `α ∂δ − Ω ∂κ/κ + Ω^ω ∂β/β` with `α = Σ_c a_c p_c` and `β = κλ′D′`, and over
+# `λ′` the same less `2√κ Σ_c ω_c γ_c`.
 # `K`'s symbolic analysis, the selected inverse's plan and the cells of each
 # station gain are kept in `sys.evidence` (`_evidence_layout`), with `hpos` the
 # pattern of the data curvature, and the results read buffers the next call
@@ -1102,7 +1206,7 @@ end
 
 function _joint_curvature_at!(sys, profile, hpos, ev)
     (; g, cells, σ, executor) = profile
-    (; D, X, w̃) = ev
+    (; D, X, Λ, w̃, w̃ω) = ev
     pc = ev.p
     K = sys.layout.K
     for (j, rng) in pairs(cells.ranges)
@@ -1114,28 +1218,37 @@ function _joint_curvature_at!(sys, profile, hpos, ev)
             Dj += pc[k]
         end
         D[j], X[j] = Dj, abs2(N)
-        λ = cells.λ[j]
+        λ = Λ[j] = _relative_precision(g, cells, j)
         κ = Dj > 0 ? _curvature_weights(X[j], Dj + λ, σ > 0 && λ > 0).κ : 0.0
+        project = σ > 0 && λ > 0 && isfinite(λ)
         for k in rng
-            w̃[k] = sqrt(κ) * pc[k]
+            w̃[k] = sqrt(κ) * (project ? pc[k] + λ * cells.ω[k] : pc[k])
+            w̃ω[k] = project ? sqrt(κ * λ * (Dj + λ)) * cells.ω[k] : 0.0
         end
     end
     F0 = ev.factor[]
     F = ev.factor[] = isnothing(F0) ? cholesky(Symmetric(K); check = false) : cholesky!(F0, Symmetric(K); check = false)
     issuccess(F) || _not_positive_definite()
-    θ, U = _top_eigenpairs(Y -> _capacitance_product(sys, F, ev, cells, σ, Y, executor), length(D))
+    nJ = length(D)
+    lift(w, X) = _embed(sys, _lift(sys, ev, cells, σ, X, executor, w))
+    θω, Uω = any(!iszero, w̃ω) ? _top_eigenpairs(Y -> _restrict(sys, ev, cells, σ, F \ lift(w̃ω, Y), executor, w̃ω), nJ) : (Float64[], zeros(nJ, 0))
+    Vω = F \ lift(w̃ω, Uω)
+    K₁solve(v) = (y = F \ v; y .-= Vω * ((Vω' * v) ./ (1 .+ θω)); y)
+    θ, U = _top_eigenpairs(Y -> _restrict(sys, ev, cells, σ, K₁solve(lift(w̃, Y)), executor), nJ)
     all(<(1), θ) || _not_positive_definite()
     gains = Ref{Matrix{Float64}}()
+    Vq = Ref{Matrix{Float64}}()
     function inverse()
-        V = F \ _embed(sys, _lift(sys, ev, cells, σ, U, executor))
-        Vs = V ./ sqrt.(1 .- θ)'
+        V = Vq[] = K₁solve(lift(w̃, U))
         Σ = ev.selected[]
         Σ = ev.selected[] = isnothing(Σ) ? SelectedInverse(F, K) : _selected_inverse!(Σ, F)
         Σv = nonzeros(Σ.Σ)
-        Vt = permutedims(Vs)
+        Vt = permutedims(V ./ sqrt.(1 .- θ)')
+        Vωt = permutedims(Vω ./ sqrt.(1 .+ θω)')
         tforeach(axes(K, 2); scheduler = executor) do j
             for p in nzrange(K, j)
-                Σv[p] += dot(view(Vt, :, rowvals(K)[p]), view(Vt, :, j))
+                i = rowvals(K)[p]
+                Σv[p] += dot(view(Vt, :, i), view(Vt, :, j)) - dot(view(Vωt, :, i), view(Vωt, :, j))
             end
         end
         gains[] = permutedims(sys.J * view(V ./ (1 .- θ)', axes(sys.J, 2), :))
@@ -1146,29 +1259,44 @@ function _joint_curvature_at!(sys, profile, hpos, ev)
         JV = gains[]
         Ut = permutedims(U)
         level = vec(sum(abs2.(U) .* (θ ./ (1 .- θ))'; dims = 2))
-        dp, dX, dD = zeros(length(pc)), zeros(length(D)), zeros(length(D))
-        tforeach(_blocks(length(D), executor); scheduler = executor) do js
+        Gω = _restrict(sys, ev, cells, σ, Vq[], executor, w̃ω)
+        levelω = vec(sum(abs2.(Uω) .* (θω ./ (1 .+ θω))'; dims = 2)) .+ vec(sum(abs2.(Gω) ./ (1 .- θ)'; dims = 2))
+        dp, dX, dD, dλ = zeros(length(pc)), zeros(nJ), zeros(nJ), zeros(nJ)
+        tforeach(_blocks(nJ, executor); scheduler = executor) do js
             for j in js
                 D[j] > 0 || continue
-                λ = cells.λ[j]
-                (; δ, κ, dδ, dκ) = _curvature_weights(X[j], D[j] + λ, σ > 0 && λ > 0)
+                λ = Λ[j]
+                isfinite(λ) || continue
+                D′ = D[j] + λ
+                (; δ, κ, dδ, dκ) = _curvature_weights(X[j], D′, σ > 0 && λ > 0)
                 u = view(Ut, :, j)
-                α = 0.0
+                α = Γ = 0.0
                 for k in cells.ranges[j]
                     h = hpos[cells.e[k]]
                     a = gH[h[1]] + gH[h[2]] + σ * (gH[h[3]] + gH[h[4]])
                     γ = dot(view(JV, :, cells.na[k]), u) + σ * dot(view(JV, :, cells.nb[k]), u)
                     dp[k] = δ * a - 2 * sqrt(κ) * γ
                     α += a * pc[k]
+                    Γ += cells.ω[k] * γ
                 end
                 Ω = κ > 0 ? level[j] / κ : 0.0
                 dX[j] = α * dδ.X - Ω * dκ.X
                 dD[j] = α * dδ.D - Ω * dκ.D
+                λ > 0 || continue
+                dλ[j] = dD[j]
+                if σ > 0 && κ > 0
+                    β = κ * λ * D′
+                    Ωω = levelω[j] / β
+                    dX[j] += Ωω * λ * D′ * dκ.X
+                    dD[j] += Ωω * λ * (D′ * dκ.D + κ)
+                    dλ[j] += Ωω * (λ * D′ * dκ.D + κ * (D′ + λ)) - 2 * sqrt(κ) * Γ
+                end
             end
         end
-        return (; p = dp, X = dX, D = dD)
+        return (; p = dp, X = dX, D = dD, λ = dλ)
     end
-    return (; logdet = logdet(F) + sum(t -> log1p(-t), θ; init = 0.0), inverse, weight_gradient)
+    logdet_A = logdet(F) + sum(log1p, θω; init = 0.0) + sum(t -> log1p(-t), θ; init = 0.0)
+    return (; logdet = logdet_A, inverse, weight_gradient)
 end
 
 # The `r` largest eigenpairs of the positive semidefinite `T` of order `m`,
@@ -1196,16 +1324,11 @@ function _ritz_pairs(mul, m, r)
     return max.(e.values, 0.0), X * e.vectors
 end
 
-# `T X = B̃ᵀ K⁻¹ B̃ X` for a block `X` over the `J` (`_joint_curvature!`), with `F` the
-# factor of `K`.
-_capacitance_product(sys, F, ev, cells, σ, X, executor) =
-    _restrict(sys, ev, cells, σ, F \ _embed(sys, _lift(sys, ev, cells, σ, X, executor)), executor)
-
 # `Jᵀ G̃ X`, `B̃ X` over the parameters, with `G̃` the station gains' weights in each
 # `J`, `w̃_c (e_a + σ e_b)` for each of its cells: summed per station gain over
 # the cells it enters (`ev.bygain`).
-function _lift(sys, ev, cells, σ, X, executor)
-    (; bygain, gainptr, cellj, w̃) = ev
+function _lift(sys, ev, cells, σ, X, executor, w̃ = ev.w̃)
+    (; bygain, gainptr, cellj) = ev
     Xt = permutedims(X)
     Gt = zeros(size(X, 2), length(gainptr) - 1)
     tforeach(_blocks(length(gainptr) - 1, executor); scheduler = executor) do ns
@@ -1219,12 +1342,12 @@ function _lift(sys, ev, cells, σ, X, executor)
 end
 
 # `G̃ᵀ J Y[θ]` over the `J`, for `Y` over the unknowns.
-function _restrict(sys, ev, cells, σ, Y, executor)
+function _restrict(sys, ev, cells, σ, Y, executor, w̃ = ev.w̃)
     Yg = permutedims(sys.J * view(Y, axes(sys.J, 2), :))
     out = zeros(size(Y, 2), length(cells.ranges))
     tforeach(_blocks(length(cells.ranges), executor); scheduler = executor) do js
         for j in js, k in cells.ranges[j]
-            view(out, :, j) .+= ev.w̃[k] .* (view(Yg, :, cells.na[k]) .+ σ .* view(Yg, :, cells.nb[k]))
+            view(out, :, j) .+= w̃[k] .* (view(Yg, :, cells.na[k]) .+ σ .* view(Yg, :, cells.nb[k]))
         end
     end
     return permutedims(out)
@@ -1258,8 +1381,8 @@ end
 # The fixed structure of `_joint_curvature!` for `sys` over `cells`: per station
 # gain the cells it enters (`bygain` from `gainptr[n]` on, a cell's index, negated
 # where the gain is its second), each cell's `J`, buffers for the cells' `p_c`
-# and `w̃_c = √κ_J p_c` and each `J`'s `D_J` and `X_J`, and places for `K`'s factor
-# and its selected inverse.
+# and the weights `w̃_c` of `B̃` and `w̃ω_c` of `B_ω`, and each `J`'s `D_J`,
+# `X_J` and `λ′_J`, and places for `K`'s factor and its selected inverse.
 function _evidence_layout(sys, cells)
     ngains = size(sys.J, 1)
     uses = zeros(Int, ngains)
@@ -1274,7 +1397,8 @@ function _evidence_layout(sys, cells)
     foreach(((j, rng),) -> (cellj[rng] .= j), pairs(cells.ranges))
     ncells = length(cells.w)
     return (;
-        bygain, gainptr, cellj, p = zeros(ncells), w̃ = zeros(ncells), D = zeros(length(cells.ranges)), X = zeros(length(cells.ranges)),
+        bygain, gainptr, cellj, p = zeros(ncells), w̃ = zeros(ncells), w̃ω = zeros(ncells),
+        D = zeros(length(cells.ranges)), X = zeros(length(cells.ranges)), Λ = zeros(length(cells.ranges)),
         factor = Ref{Union{Nothing, CHOLMOD.Factor{Float64, Int}}}(nothing), selected = Ref{Any}(nothing),
     )
 end

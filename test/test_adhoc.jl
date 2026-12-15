@@ -284,7 +284,7 @@ end
 
 # With the source terms integrated out, the parallel hands' prior variance is
 # of the order of their power and the cross-hands' far below it.
-# A source power table for `GaussianLevel` over the station pairs and feed
+# A source power table for `ConstantSource` over the station pairs and feed
 # pairs of the sums `r`, `P(fp)` on every station pair.
 power_table(r, P) = Dict(
     "SRC" => DimArray(
@@ -307,29 +307,35 @@ power_table(r, P) = Dict(
     # A zero prior variance takes a source term as zero, so its data drop out:
     # the cross-hands at zero variance give the fit without them.
     P = fp -> fp[1] == fp[2] ? 0.5 : 0.0
-    source = SourceModel(; level = GaussianLevel(power_table(r, P)))
-    with_zero = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    strategy = MarginalizeSource()
+    source = ConstantSource(power_table(r, P))
+    with_zero = FRa.solve_adhoc(r, w, names; source, strategy, field = "SRC", kw...)
     w_parallel = copy(w)
     for (p, fp) in pairs(lookup(w, FRa.FeedPair))
         fp[1] == fp[2] || (parent(w_parallel)[:, p, :] .= 0)
     end
-    without = FRa.solve_adhoc(r, w_parallel, names; source, field = "SRC", kw...)
+    without = FRa.solve_adhoc(r, w_parallel, names; source, strategy, field = "SRC", kw...)
     @test parent(with_zero.phase) ≈ parent(without.phase) atol = 1.0e-6
     @test parent(with_zero.logamp) ≈ parent(without.logamp) atol = 1.0e-6
 
     # At high signal-to-noise the prior barely matters: the fit is the profiled one's.
     r, w, names = adhoc_sums(screen; η, σ = 0.02, rng)
-    source = SourceModel(; level = GaussianLevel(power_table(r, _ -> 0.5)))
-    integrated = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    source = ConstantSource(power_table(r, _ -> 0.5))
+    integrated = FRa.solve_adhoc(r, w, names; source, strategy, field = "SRC", kw...)
     profiled = FRa.solve_adhoc(r, w, names; kw...)
     @test maximum(abs, adhoc_error(integrated, screen)) < 0.05
     @test maximum(abs, parent(integrated.phase) .- parent(profiled.phase)) < 1.0e-3
 
     # The table must cover the scan's source, station pairs and feed pairs.
-    @test_throws "no entry for source OTHER" FRa.solve_adhoc(r, w, names; source, field = "OTHER", kw...)
+    @test_throws "no entry for source OTHER" FRa.solve_adhoc(r, w, names; source, strategy, field = "OTHER", kw...)
     partial = Dict("SRC" => power_table(r, _ -> 0.5)["SRC"][FRa.FeedPair(At([(1, 1), (2, 2)]))])
-    @test_throws "no entry for S1–S2, feed pair (1, 2)" FRa.solve_adhoc(r, w, names; source = SourceModel(; level = GaussianLevel(partial)), field = "SRC", kw...)
-    @test_throws "finite and ≥ 0" GaussianLevel(power_table(r, _ -> -1.0))
+    @test_throws "no entry for S1–S2, feed pair (1, 2)" FRa.solve_adhoc(r, w, names; source = ConstantSource(partial), strategy, field = "SRC", kw...)
+    @test_throws "finite and ≥ 0" ConstantSource(power_table(r, _ -> -1.0))
+
+    # Marginalizing needs a prior, and a prior is only marginalized.
+    @test_throws "MarginalizeSource needs a prior" Adhoc(; strategy)
+    @test_throws "MAPSource does not support a prior" Adhoc(; source)
+    @test_throws "MarginalizeSource needs a prior" FRa.solve_adhoc(r, w, names; strategy, kw...)
 end
 
 @testset "source_power" begin
@@ -407,21 +413,33 @@ end
         (; g, S, cells, σ) = profile
         n = size(sys.layout.K, 1)
         # `K` less the elimination of each `S` and, on the log-amplitudes of a
-        # source term integrated out, its log term's rank-one part: `κ p pᵀ`
-        # with `κ = |S|²/D′ + 4/D′²`, `D′ = Σ p + λ`.
-        B = zeros(n, length(cells.ranges))
-        κ = zeros(length(cells.ranges))
+        # source term integrated out, its log term's rank-one part: `κ q qᵀ`
+        # with `κ = |S|²/D′ + 4/D′²`, `D′ = Σ p + λ′`; there the prior is on
+        # `e^m S`, `m` the weighted mean of the cells' log-amplitudes, so
+        # `λ′ = λe^{2m}`, `q = p + λ′ω` with `ω` the cells' shares of the
+        # weight, and `κλ′D′ ωωᵀ` is added back.
+        nJ = length(cells.ranges)
+        B, Bω = zeros(n, nJ), zeros(n, nJ)
+        κ, β = zeros(nJ), zeros(nJ)
         for (j, rng) in pairs(cells.ranges)
+            W = sum(cells.w[rng])
+            m = sum(k -> cells.w[k] * log(abs(g[cells.na[k]] * g[cells.nb[k]])), rng) / W
+            λ = cells.λ[j] * exp(2m)
+            relative = σ > 0 && λ > 0
             D = 0.0
             for k in rng
                 p = cells.w[k] * abs2(g[cells.na[k]] * conj(g[cells.nb[k]]))
+                ω = cells.w[k] / W
                 D += p
-                B[axes(sys.J, 2), j] .+= p .* (sys.J[cells.na[k], :] .+ σ .* sys.J[cells.nb[k], :])
+                e = sys.J[cells.na[k], :] .+ σ .* sys.J[cells.nb[k], :]
+                B[axes(sys.J, 2), j] .+= (relative ? p + λ * ω : p) .* e
+                Bω[axes(sys.J, 2), j] .+= ω .* e
             end
-            D′ = D + cells.λ[j]
-            κ[j] = abs2(S[j]) / D′ + (σ > 0 && cells.λ[j] > 0 ? 4 / D′^2 : 0.0)
+            D′ = D + λ
+            κ[j] = abs2(S[j]) / D′ + (relative ? 4 / D′^2 : 0.0)
+            β[j] = relative ? κ[j] * λ * D′ : 0.0
         end
-        A = Matrix(sys.layout.K) - B * Diagonal(κ) * B'
+        A = Matrix(sys.layout.K) - B * Diagonal(κ) * B' + Bω * Diagonal(β) * Bω'
         joint = FRa._joint_curvature!(sys, profile, ctx.hpos)
         @test joint.logdet ≈ logdet(A) rtol = 1.0e-10
         Σ, Ainv = joint.inverse(), inv(A)

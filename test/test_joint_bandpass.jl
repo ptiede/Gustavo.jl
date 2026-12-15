@@ -1468,7 +1468,7 @@ end
     g = exp.(complex.(ℓ0, φ0))
     S = FP._source!(zeros(ComplexF64, length(cells.ranges)), g, cells, ex)
     lin = FP._linearize(g, S, cells, n, length(gain_pairs), ex)
-    grad, qℓ = FP._level_terms!(zeros(n), copy(lin.q), g, cells)
+    grad, qℓ = FP._level_terms!(zeros(n), copy(lin.q), g, S, cells)
     H, pos = FP._curvature_pattern(gain_pairs, n)
     unit(i) = Float64.((1:n) .== i)
     f(ℓ, φ) = FP._profiled_objective(exp.(complex.(ℓ, φ)), cells, ex)
@@ -1483,6 +1483,16 @@ end
         fdg = [(fσ(x0 + 1.0e-6 * unit(i)) - fσ(x0 - 1.0e-6 * unit(i))) / 2.0e-6 for i in 1:n]
         @test -b ≈ fdg rtol = 1.0e-6
     end
+    # A constant on one station's log-amplitudes over every channel, which the
+    # source terms absorb, leaves the objective unchanged.
+    shift = [i <= n ÷ 3 ? 0.3 : 0.0 for i in 1:n]
+    @test f(ℓ0 .+ shift, φ0) ≈ f(ℓ0, φ0) rtol = 1.0e-12
+    # Neither curvature acts along it.
+    heldℓ = Matrix(FP._data_curvature!(copy(H), pos, qℓ, 1))
+    scale = maximum(abs, heldℓ)
+    @test maximum(abs, heldℓ * shift + FP._gauss_newton_product!(zeros(n), shift, g, S, cells, 1, ex)) < 1.0e-12 * scale
+    @test maximum(abs, heldℓ * shift + FP._profile_product!(zeros(n), shift, g, S, cells, 1, ex)) < 1.0e-12 * scale
+
     fj(v) = f(v[(n + 1):end], v[1:n])
     held = cat(Matrix(FP._data_curvature!(copy(H), pos, lin.q, -1)), Matrix(FP._data_curvature!(copy(H), pos, qℓ, 1)); dims = (1, 2))
     joint = reduce(hcat, [vcat(FP._joint_profile_product!(zeros(n), zeros(n), e[1:n], e[(n + 1):end], g, S, cells, ex)...) for e in (Float64.((1:2n) .== i) for i in 1:2n)])
@@ -1490,10 +1500,13 @@ end
     @test maximum(abs, held + joint - fd) < 1.0e-5 * maximum(abs, fd)
 
     # The objective of one source term is the negative log of the likelihood
-    # integrated over it, `∫ exp(−χ²/2) N(S; 0, 1/λ) d²S`, here by quadrature.
+    # integrated over it, `∫ exp(−χ²/2) N(S; 0, 1/λ′) d²S`, here by quadrature,
+    # with `λ′ = λ e^{2m}` and `m` the weighted mean log-amplitude of its cells.
     j = 1
-    rngj, λ = cells.ranges[j], cells.λ[j]
-    one = FP.BandpassCells(cells.r[rngj], cells.w[rngj], cells.e[rngj], cells.na[rngj], cells.nb[rngj], [1:length(rngj)], [λ], [1:1])
+    rngj = cells.ranges[j]
+    one = FP.BandpassCells(cells.r[rngj], cells.w[rngj], cells.e[rngj], cells.na[rngj], cells.nb[rngj], [1:length(rngj)], [cells.λ[j]], [1:1])
+    m = sum(k -> one.w[k] * log(abs(g[one.na[k]] * g[one.nb[k]])), eachindex(one.w)) / sum(one.w)
+    λ = cells.λ[j] * exp(2m)
     χ2(s) = sum(k -> abs2(one.r[k] - one.w[k] * g[one.na[k]] * s * conj(g[one.nb[k]])) / one.w[k], eachindex(one.r))
     s0 = FP._source!(zeros(ComplexF64, 1), g, one, ex)[1]
     h = 0.004

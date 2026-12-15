@@ -327,7 +327,9 @@ end
 Fit the station bandpass against the actual complex visibilities, with each
 component's prior acting inside the solve rather than as a fit applied to it
 afterwards: the components' parameters maximize their posterior with the
-per-scan source term profiled out, and the hyperparameters given as densities
+per-scan source term removed as the [`Bandpass`](@ref Gustavo.Bandpass)
+stage's `source` and `strategy` say (profiled out by default), and the
+hyperparameters given as densities
 are at their type-II MAP, maximizing their Laplace evidence
 ([`solve_joint_bandpass!`](@ref), [`solve_joint_gains!`](@ref)).
 
@@ -431,7 +433,10 @@ can_fit(::JointSmoother, tc, geom) = _fits_bandpass_track(tc)
 
 validate_model(::JointSmoother, model) = _validate_bandpass_groups(model)
 
-function _solve_bandpass!(sm::JointSmoother, θ, results, setup; gauge::AbstractGauge, executor = SerialScheduler())
+function _solve_bandpass!(
+        sm::JointSmoother, θ, results, setup; gauge::AbstractGauge, source::AbstractSourceModel = ConstantSource(),
+        strategy::AbstractSourceStrategy = MAPSource(), executor = SerialScheduler(),
+    )
     geom = setup.geom
     components = (; phase = _bandpass_components(setup, θ, :phase), logamp = _bandpass_components(setup, θ, :logamp))
     chained = map(p -> isnothing(p.chained) ? NamedTuple[] : antenna_blocks(setup.layout, θ, p.chained...), setup.paths)
@@ -444,7 +449,7 @@ function _solve_bandpass!(sm::JointSmoother, θ, results, setup; gauge::Abstract
         fits = solve_joint_bandpass!(
             results[idx], geom, components;
             gauge, sm.max_iterations, sm.max_hyper_iterations, sm.tolerance, sm.hyper_tolerance, sm.flat_span, sm.eltype,
-            sm.linsolve, sm.hyper_optimizer, executor,
+            sm.linsolve, sm.hyper_optimizer, source, strategy, executor,
         )
         _record_track_fits!(status.phase, priors.phase, fits.phase, fits.status.phase, setup.paths.phase.chained, geom, chained.phase)
         _record_track_fits!(status.logamp, priors.logamp, fits.amp, fits.status.logamp, setup.paths.logamp.chained, geom, chained.logamp)

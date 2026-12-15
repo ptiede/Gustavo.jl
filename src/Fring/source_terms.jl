@@ -1,0 +1,222 @@
+# ── The source terms of the bandpass and adhoc solves ────────────────────────
+#
+# Both solves hold one source coherence `S` per (scan, station pair, feed
+# pair). Each `S` is its own unknown, so the model needs no polarization basis.
+# An `AbstractSourceModel` says what `S` is; an `AbstractSourceStrategy` says
+# how the fit removes it.
+
+"""
+    AbstractSourceModel
+
+The model of the source terms of the bandpass and adhoc solves:
+[`ConstantSource`](@ref).
+"""
+abstract type AbstractSourceModel end
+
+"""
+    ConstantSource(power = nothing)
+
+Each source term constant over the scan. Without `power` it has no prior.
+With `power`, the source term as the data would show it at the scan's mean
+gain amplitudes, `e^m S` with `m` the weighted mean of `log|g_a g_b|` over its
+correlations, is a complex Gaussian of mean zero and variance `P` per real
+part. `power` maps each source name to its `P` over `(AntennaPair, FeedPair)`,
+in the squared units of the visibilities, as [`source_power`](@ref) estimates
+it from data at the a priori calibration; every station pair and feed pair a
+scan fits must have an entry. A level that `S` absorbs from a station's gain
+amplitudes moves `e^m` with it, so the prior does not set the gains' level.
+`P = 0` takes that source term as zero, so its data do not inform the gains.
+
+The variances must be on the scale of the weights, which must be inverse
+variances of each visibility component ([`weight_scales`](@ref Gustavo.weight_scales)).
+A weak source term then pulls on the gains in proportion to its expected
+signal-to-noise ratio, where one without a prior pulls as much as a strong one.
+"""
+struct ConstantSource{P <: Union{Nothing, AbstractDict}} <: AbstractSourceModel
+    power::P
+    function ConstantSource{P}(power) where {P}
+        _check_source_power(power)
+        return new{P}(power)
+    end
+end
+ConstantSource(power = nothing) = ConstantSource{typeof(power)}(power)
+
+_check_source_power(::Nothing) = nothing
+function _check_source_power(power::AbstractDict)
+    for (source, table) in power
+        table isa AbstractDimArray && DimensionalData.hasdim(table, AntennaPair) && DimensionalData.hasdim(table, FeedPair) &&
+            ndims(table) == 2 || throw(ArgumentError("the source power of $source must be a DimArray over (AntennaPair, FeedPair)"))
+        all(x -> isfinite(x) && x >= 0, table) || throw(
+            ArgumentError("the source power of $source must be finite and ≥ 0"),
+        )
+    end
+    return nothing
+end
+
+"""
+    AbstractSourceStrategy
+
+How the bandpass and adhoc solves remove the source terms from their fit:
+[`MAPSource`](@ref) or [`MarginalizeSource`](@ref).
+"""
+abstract type AbstractSourceStrategy end
+
+"""
+    MAPSource()
+
+Each source term at its maximum a posteriori for any gains. For a source model
+without a prior, that is its best fit, so the source terms are profiled out.
+"""
+struct MAPSource <: AbstractSourceStrategy end
+
+"""
+    MarginalizeSource()
+
+Each source term integrated out of the fit under its source model's prior.
+"""
+struct MarginalizeSource <: AbstractSourceStrategy end
+
+# Whether a solve can remove the source terms of `source` by `strategy`.
+_check_source_strategy(::ConstantSource{Nothing}, ::MAPSource) = nothing
+_check_source_strategy(::ConstantSource{<:AbstractDict}, ::MarginalizeSource) = nothing
+_check_source_strategy(::ConstantSource{Nothing}, ::MarginalizeSource) = throw(
+    ArgumentError("MarginalizeSource needs a prior on the source terms: give ConstantSource the source power"),
+)
+_check_source_strategy(::ConstantSource{<:AbstractDict}, ::MAPSource) = throw(
+    ArgumentError("MAPSource does not support a prior on the source terms: use MarginalizeSource, or ConstantSource() to profile them out"),
+)
+
+# The prior precision `λ = 1/P` of each source term of the data weights `w`,
+# over `w`'s `(Scan, AntennaPair, FeedPair)`, with `fields[i]` the source of
+# the `i`th scan; `nothing` where the source terms are profiled out. A source
+# term without data needs no entry in the source power.
+function _source_precision(source::AbstractSourceModel, strategy::AbstractSourceStrategy, fields, w)
+    _check_source_strategy(source, strategy)
+    return _prior_precision(source, fields, w)
+end
+
+_prior_precision(::ConstantSource{Nothing}, fields, w) = nothing
+function _prior_precision(source::ConstantSource, fields, w)
+    length(fields) == size(w, Scan) || throw(
+        DimensionMismatch("one source per scan is needed: $(length(fields)) sources for $(size(w, Scan)) scans"),
+    )
+    power = source.power
+    pairs_, feeds = lookup(w, AntennaPair), lookup(w, FeedPair)
+    λ = zeros(size(w, Scan), length(pairs_), length(feeds))
+    for (si, field) in zip(axes(λ, 1), fields)
+        table = nothing
+        for (bi, (a, b)) in pairs(pairs_), (fi, fp) in pairs(feeds)
+            a == b && continue
+            any(>(0), view(w, Scan(si), AntennaPair(bi), FeedPair(fi))) || continue
+            if isnothing(table)
+                haskey(power, field) || throw(
+                    ArgumentError("the source power has no entry for source $field; it has $(join(keys(power), ", "))"),
+                )
+                table = power[field]
+            end
+            (a, b) in lookup(table, AntennaPair) && fp in lookup(table, FeedPair) || throw(
+                ArgumentError("the source power of $field has no entry for $(a)–$(b), feed pair $fp"),
+            )
+            λ[si, bi, fi] = inv(table[AntennaPair(At((a, b))), FeedPair(At(fp))])
+        end
+    end
+    return λ
+end
+
+# ── The source power over a track ────────────────────────────────────────────
+
+"""
+    source_power_statistics(group::XRadio.ProcessingSet) -> NamedTuple
+
+One scan's incoherent power per (station pair, feed pair), from the
+frequency-averaged visibilities per AP `y = r/w` that the adhoc stage fits:
+`x = mean(|y|² − 2/w)` over the APs with weight, an unbiased estimate of the
+scan's `|S|²` whatever the phases do, and `v`, its variance
+`Σ ((2/w)² + 2|S|²·2/w)/n²` with `|S|²` at `max(x, 0)`. The weights must be
+inverse variances of each visibility component ([`weight_scales`](@ref Gustavo.weight_scales)), and
+the data corrected as for the adhoc stage, so that frequency averaging is
+coherent.
+
+Returns `(; source, x, v)`, `x` and `v` over `(AntennaPair, FeedPair)`, `NaN`
+where a pair has no data. [`source_power`](@ref) combines them over a track.
+"""
+function source_power_statistics(group::XRadio.ProcessingSet; executor = SerialScheduler())
+    sources = unique(only(XRadio.sources(ms)) for ms in values(group))
+    length(sources) == 1 || throw(ArgumentError("a scan group observes several sources: $(join(sources, ", "))"))
+    geom = DataGeometry(group)
+    (; rbar, wbar) = _ap_sums(group, geom; executor)
+    plane = (dims(rbar, AntennaPair), dims(rbar, FeedPair))
+    x, v = fill(NaN, plane), fill(NaN, plane)
+    for bi in eachindex(lookup(rbar, AntennaPair)), fi in eachindex(lookup(rbar, FeedPair))
+        a, b = lookup(rbar, AntennaPair)[bi]
+        a == b && continue
+        r, w = view(rbar, bi, fi, :), view(wbar, bi, fi, :)
+        n = count(>(0), w)
+        n > 0 || continue
+        xs = sum(t -> w[t] > 0 ? abs2(r[t] / w[t]) - 2 / w[t] : 0.0, eachindex(w)) / n
+        s2 = max(xs, 0.0)
+        x[bi, fi] = xs
+        v[bi, fi] = sum(t -> w[t] > 0 ? (2 / w[t])^2 + 4s2 / w[t] : 0.0, eachindex(w)) / n^2
+    end
+    return (; source = String(only(sources)), x, v)
+end
+
+"""
+    source_power(statistics) -> Dict{String, DimArray}
+
+The variance `P` per real part of each source's coherence per (station pair,
+feed pair), for [`ConstantSource`](@ref), from the per-scan
+[`source_power_statistics`](@ref) of a track.
+
+The scans of one source are taken as draws of a complex Gaussian `S` of
+variance `P` per real part, so that `|S|²` has mean `2P` and variance `(2P)²`,
+each measured as `x` with variance `v`: `x ~ N(2P, (2P)² + v)`. `P` is the
+maximum of that likelihood times a half-Cauchy prior on `√P`, whose scale is
+the moment estimate `√(max(mean x, 0)/2)` of the strongest feed pair on the
+same station pair. A feed pair without signal then fits near `P = 0`, and one
+with signal is held by its data rather than the prior. A station pair whose
+feed pairs all average to no power gets `P = 0` on all of them.
+"""
+function source_power(statistics)
+    return Dict(source => _source_power(filter(s -> s.source == source, collect(statistics))) for source in unique(s.source for s in statistics))
+end
+
+function _source_power(stats)
+    pairs_ = unique(reduce(vcat, [collect(lookup(s.x, AntennaPair)) for s in stats]))
+    feeds = sort!(unique(reduce(vcat, [collect(lookup(s.x, FeedPair)) for s in stats])))
+    P = zeros(AntennaPair(pairs_), FeedPair(feeds))
+    for (bi, pair) in pairs(pairs_)
+        samples = map(feeds) do fp
+            xv = [
+                (s.x[AntennaPair(At(pair)), FeedPair(At(fp))], s.v[AntennaPair(At(pair)), FeedPair(At(fp))])
+                    for s in stats if pair in lookup(s.x, AntennaPair) && fp in lookup(s.x, FeedPair)
+            ]
+            filter(t -> isfinite(first(t)), xv)
+        end
+        moment = [isempty(xv) ? 0.0 : max(mean(first.(xv)), 0.0) / 2 for xv in samples]
+        scale = sqrt(maximum(moment; init = 0.0))
+        scale > 0 || continue
+        for (fi, xv) in pairs(samples)
+            isempty(xv) || (P[bi, fi] = _power_map(first.(xv), last.(xv), scale)^2)
+        end
+    end
+    return P
+end
+
+# The maximum over `a = √P ≥ 0` of `Σ log N(x; 2a², 4a⁴ + v)` plus the log of a
+# half-Cauchy density of scale `c` on `a`: the best of a grid from `c·10⁻⁴` to
+# `c·10³` and zero, refined by golden section between its neighbors.
+function _power_map(x, v, c)
+    f(a) = sum(((xs, vs),) -> -log(4a^4 + vs) / 2 - (xs - 2a^2)^2 / (2 * (4a^4 + vs)), zip(x, v)) - log1p((a / c)^2)
+    grid = [0.0; c .* exp10.(range(-4, 3; length = 701))]
+    values_ = f.(grid)
+    i = argmax(values_)
+    lo, hi = grid[max(i - 1, 1)], grid[min(i + 1, length(grid))]
+    ϕ = (sqrt(5) - 1) / 2
+    for _ in 1:60
+        m1, m2 = hi - ϕ * (hi - lo), lo + ϕ * (hi - lo)
+        f(m1) < f(m2) ? (lo = m1) : (hi = m2)
+    end
+    a = (lo + hi) / 2
+    return f(a) >= values_[i] ? a : grid[i]
+end

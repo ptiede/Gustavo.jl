@@ -4,7 +4,8 @@
 # components and implements `solve`, reading the data through `each_group`.
 
 """
-    Bandpass(; model, gauge = ZeroSumPhase(), smoother = JointSmoother())
+    Bandpass(; model, gauge = ZeroSumPhase(), smoother = JointSmoother(), source = ConstantSource(),
+             strategy = MAPSource())
 
 The bandpass stage: the time-global phase / log-amplitude station bandpass,
 solved from the residual of whichever earlier solutions have already been
@@ -14,7 +15,11 @@ is `model`, a [`GainModel`](@ref) whose every component carries a prior — see
 frequency states how a component's values relate within a spectral window. How it is solved
 lives on `smoother`, a [`Fring.JointSmoother`](@ref), which fits the complex visibilities
 against an explicit per-scan source coherence and so does not assume the
-calibrator is unresolved and unpolarized. `gauge`, an
+calibrator is unresolved and unpolarized. That source coherence, one per
+scan, station pair and feed pair, is as `source` models it, an
+[`AbstractSourceModel`](@ref), and removed from the fit by `strategy`, an
+[`AbstractSourceStrategy`](@ref): profiled out by default, or integrated out
+under a prior with [`MarginalizeSource`](@ref). `gauge`, an
 [`AbstractGauge`](@ref), references the bandpass phase: `JointSmoother`
 moves the solved phases onto its constraints after the fit, along the phases
 the data leave free. A phase-only or amplitude-only model holds the other half
@@ -32,19 +37,22 @@ example on calibrator scans held in memory:
     fr = fit(FringeClosure(; gauge), fit(FringeSearch(), calibrator_scans))
     bp = fit(Bandpass(; model, gauge), calibrate(fr, calibrator_scans; flag_bad = false, apply_flags = false))
 """
-Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge} <: AbstractSolver
+Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractSourceStrategy} <: AbstractSolver
     model::M
     smoother::Fring.JointSmoother = Fring.JointSmoother()
     gauge::G = ZeroSumPhase()
-    function Bandpass(model::M, smoother, gauge::G) where {M, G}
+    source::S = ConstantSource()
+    strategy::T = MAPSource()
+    function Bandpass(model::M, smoother, gauge::G, source::S, strategy::T) where {M, G, S, T}
         _check_solver_gauge(gauge, model)
-        return new{M, G}(model, smoother, gauge)
+        Fring._check_source_strategy(source, strategy)
+        return new{M, G, S, T}(model, smoother, gauge, source, strategy)
     end
 end
 
 """
-    Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), source = SourceModel(),
-          hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 5.0)
+    Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), source = ConstantSource(),
+          strategy = MAPSource(), hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 5.0)
 
 The per-integration station-gain stage (adhoc): solves each scan's per-AP
 station phases and log-amplitudes on the fringe/bandpass residual. What is fit
@@ -53,9 +61,10 @@ optional adhoc logamp component, and their priors — see
 [`Fring.default_adhoc_model`](@ref) for the default (feed-common, OU priors
 along time) form. Each scan is one joint solve ([`Fring.solve_joint_gains!`](@ref))
 of the scan's frequency-averaged visibilities, with the source coherence per
-station pair and feed pair modeled by `source`, a [`SourceModel`](@ref)
-(profiled out by default, or integrated out under a Gaussian prior with
-[`GaussianLevel`](@ref)), and the priors' hyperparameters resolved per
+station pair and feed pair as `source` models it, an
+[`AbstractSourceModel`](@ref), and removed from the fit by `strategy`, an
+[`AbstractSourceStrategy`](@ref) (profiled out by default, or integrated out
+under a prior with [`MarginalizeSource`](@ref)), and the priors' hyperparameters resolved per
 (station, feed node, scan). The data see only the phase
 differences within an AP, so the priors hold each AP's common phase; `gauge`,
 an [`AbstractGauge`](@ref), then sets it, so the applied correction does not
@@ -74,15 +83,17 @@ evidence by `hyper_optimizer`, an [Optimization.jl](https://docs.sciml.ai/Optimi
 optimizer that takes a gradient and bounds (L-BFGS-B by default), until a
 Newton step would gain less than `hyper_tolerance` nats of log evidence.
 """
-Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: SourceModel, O} <: AbstractSolver
+Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractSourceStrategy, O} <: AbstractSolver
     model::M = Fring.default_adhoc_model()
     gauge::G = ZeroSumPhase()
-    source::S = SourceModel()
+    source::S = ConstantSource()
+    strategy::T = MAPSource()
     hyper_optimizer::O = Fring.LBFGSB(m = 20)
     hyper_tolerance::Float64 = 5.0
-    function Adhoc(model::M, gauge::G, source::S, hyper_optimizer::O, hyper_tolerance) where {M, G, S, O}
+    function Adhoc(model::M, gauge::G, source::S, strategy::T, hyper_optimizer::O, hyper_tolerance) where {M, G, S, T, O}
         _check_solver_gauge(gauge, model)
-        return new{M, G, S, O}(model, gauge, source, hyper_optimizer, hyper_tolerance)
+        Fring._check_source_strategy(source, strategy)
+        return new{M, G, S, T, O}(model, gauge, source, strategy, hyper_optimizer, hyper_tolerance)
     end
 end
 
@@ -207,14 +218,16 @@ function _solve_group(s::Bandpass, ctx::SolveContext, setup, group)
     length(sources) == 1 || throw(
         ArgumentError("a scan group observes several sources: $(join(sources, ", "))")
     )
-    return (; rl, wl, ti = Calibration._time_index(ctx.geom, t0), source = only(sources))
+    return (; rl, wl, ti = Calibration._time_index(ctx.geom, t0), source = String(only(sources)))
 end
 
 function solve(s::Bandpass, ctx::SolveContext)
     setup = _group_setup(s, ctx)
     results = each_group(group -> _solve_group(s, ctx, setup, group), ctx)
     isempty(results) && return (; nscans = 0)     # no scans → bandpass stays 0
-    report = Fring._solve_bandpass!(s.smoother, ctx.θ, results, setup; gauge = ctx.gauge, executor = inner_executor(ctx.exec))
+    report = Fring._solve_bandpass!(
+        s.smoother, ctx.θ, results, setup; gauge = ctx.gauge, s.source, s.strategy, executor = inner_executor(ctx.exec),
+    )
     # The solve's per-track record travels with the solution's info, so a
     # consumer can tell a measured bandpass track from a placeholder without
     # re-deriving it from the gains (where the two look identical).
@@ -231,7 +244,7 @@ _group_setup(::Adhoc, ctx::SolveContext) = (; ctx.layout, plans = Fring._adhoc_p
 
 _solve_group(s::Adhoc, ctx::SolveContext, setup, group) = Fring.adhoc_scan!(
     ctx.θ, group, ctx.geom, setup, ctx.gauge;
-    executor = inner_executor(ctx.exec), s.source, s.hyper_optimizer, s.hyper_tolerance,
+    executor = inner_executor(ctx.exec), s.source, s.strategy, s.hyper_optimizer, s.hyper_tolerance,
 )
 
 function solve(s::Adhoc, ctx::SolveContext)

@@ -10,8 +10,8 @@
 # (station pair, feed pair) eliminated and each station's priors along time.
 #
 # The source coherence stays its own unknown per (station pair, feed pair) and
-# constant over the scan, profiled out or integrated out under a Gaussian prior
-# (`SourceModel`): that keeps the model independent of the polarization basis,
+# constant over the scan, as its `AbstractSourceModel` says, and removed from
+# the fit by an `AbstractSourceStrategy`: that keeps the model independent of the polarization basis,
 # since the source EVPA, the D-terms and the source's closure phase land in it
 # rather than in the station phases, and it holds the source's flux, so an
 # amplitude change common to every station within a scan lands on the
@@ -120,14 +120,15 @@ end
 # carries no data or the observable is not fit.
 function _solve_adhoc!(
         blocks, rbar, wbar, ti, geom::DataGeometry, gauge::AbstractGauge;
-        source::SourceModel = SourceModel(), field = nothing, tolerance = 0.1, kw...,
+        source::AbstractSourceModel = ConstantSource(), strategy::AbstractSourceStrategy = MAPSource(), field = nothing,
+        tolerance = 0.1, kw...,
     )
     cell_dims = (AntennaPair, FeedPair, Ti)
     r, w = map((rbar, wbar)) do x
         y = permutedims(x, cell_dims)
         DimArray(reshape(parent(y), 1, size(y)...), (Scan(1:1), DimensionalData.dims(y)...))
     end
-    precision = _source_precision(source, field, r)
+    precision = _source_precision(source, strategy, [field], w)
     amp = !isnothing(blocks.logamp)
     fits = solve_joint_gains!(
         (; phase = [blocks.phase], logamp = amp ? [blocks.logamp] : typeof(blocks.phase)[]), (; r, w), geom;
@@ -164,8 +165,8 @@ _unfit_priors(geom) = DimArray(
 )
 
 """
-    solve_adhoc(rbar, wbar, antennas; gauge, model = default_adhoc_model(), source = SourceModel(),
-                field = nothing, kw...) -> DimStack
+    solve_adhoc(rbar, wbar, antennas; gauge, model = default_adhoc_model(), source = ConstantSource(),
+                strategy = MAPSource(), field = nothing, kw...) -> DimStack
 
 The per-AP station gains of one scan: `rbar = Σ w·v` and `wbar = Σ w`, the
 weighted sums of the residual visibilities over frequency, over `AntennaPair`,
@@ -176,8 +177,10 @@ components ([`default_adhoc_model`](@ref)) with `antennas` the station names.
 a tenth of its standard error.
 
 The model is `V_ab,p(t) = exp(η_na(t) + η_nb(t) + i(φ_na(t) − φ_nb(t)))·S_ab,p`
-with `S` per (station pair, feed pair) modeled by `source` ([`SourceModel`](@ref)),
-`field` the source the scan observes (needed by a [`GaussianLevel`](@ref)),
+with `S` per (station pair, feed pair) as `source` models it
+([`AbstractSourceModel`](@ref)), removed from the fit by `strategy`
+([`AbstractSourceStrategy`](@ref)), `field` the source the scan observes
+(needed by a prior on `S`),
 `n` a station's feed node, and each station's priors on its own phase and
 log-amplitude along time.
 The data see only the phase differences within an AP: the priors hold each
@@ -197,7 +200,8 @@ function solve_adhoc(
         rbar::DimensionalData.AbstractDimArray{<:Complex, 3},
         wbar::DimensionalData.AbstractDimArray{<:Real, 3},
         antennas::AbstractVector;
-        gauge::AbstractGauge, model::GainModel = default_adhoc_model(), source::SourceModel = SourceModel(), field = nothing, kw...,
+        gauge::AbstractGauge, model::GainModel = default_adhoc_model(), source::AbstractSourceModel = ConstantSource(),
+        strategy::AbstractSourceStrategy = MAPSource(), field = nothing, kw...,
     )
     times = collect(Float64, lookup(rbar, Ti))
     nfeed = maximum(maximum, lookup(rbar, FeedPair))
@@ -206,7 +210,7 @@ function solve_adhoc(
     plans = _adhoc_plans(model, layout)
     θ = zeros(layout.nθ)
     blocks = map(p -> isnothing(p) ? nothing : antenna_blocks(layout, θ, p.path...), plans)
-    priors = _solve_adhoc!(blocks, rbar, wbar, eachindex(times), geom, _gauge_for(gauge, plans.phase.path); source, field, kw...)
+    priors = _solve_adhoc!(blocks, rbar, wbar, eachindex(times), geom, _gauge_for(gauge, plans.phase.path); source, strategy, field, kw...)
     station = Dict(n => i for (i, n) in pairs(geom.antennas))
     covered = falses(length(antennas), nfeed, length(times))
     for I in CartesianIndices(wbar)
@@ -243,13 +247,14 @@ end
 
 """
     adhoc_scan!(θ, group::XRadio.ProcessingSet, geom::DataGeometry, setup, gauge;
-                executor = SerialScheduler(), source = SourceModel(), hyper_optimizer = LBFGSB(m = 20),
-                hyper_tolerance = 5.0) -> NamedTuple
+                executor = SerialScheduler(), source = ConstantSource(), strategy = MAPSource(),
+                hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 5.0) -> NamedTuple
 
 The adhoc solve of one scan group, on data already gain-corrected: sum the
 per-(station pair, feed pair, AP) inverse-variance residual over every band
 (`weighted_sums`), fit the adhoc components under each station's priors
-(`solve_joint_gains!`, the source terms as `source` gives, its hyperparameters by
+(`solve_joint_gains!`, the source terms as `source` models them and removed
+by `strategy`, its hyperparameters by
 `hyper_optimizer` to `hyper_tolerance`), and write
 this scan's `PerIntegration` θ entries
 (disjoint per scan, so scan groups may solve in parallel). `setup` holds the
@@ -263,7 +268,8 @@ with no unflagged cross-correlation keeps its θ entries, with a warning, and ev
 """
 function adhoc_scan!(
         θ, group::XRadio.ProcessingSet, geom::DataGeometry, setup, gauge;
-        executor = SerialScheduler(), source::SourceModel = SourceModel(), hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 5.0,
+        executor = SerialScheduler(), source::AbstractSourceModel = ConstantSource(), strategy::AbstractSourceStrategy = MAPSource(),
+        hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 5.0,
     )
     (; rbar, wbar, ti) = _ap_sums(group, geom; executor)
     t0 = minimum(gti -> geom.times[gti], ti)
@@ -277,7 +283,7 @@ function adhoc_scan!(
     field = String(only(unique(only(XRadio.sources(ms)) for ms in values(group))))
     priors = _solve_adhoc!(
         blocks, rbar, wbar, ti, geom, _gauge_for(gauge, setup.plans.phase.path);
-        source, field, executor, hyper_optimizer, hyper_tolerance,
+        source, strategy, field, executor, hyper_optimizer, hyper_tolerance,
     )
     return map(per_scan, priors)
 end
