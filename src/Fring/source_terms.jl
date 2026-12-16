@@ -2,8 +2,8 @@
 #
 # Both solves hold one source coherence `S` per (scan, station pair, feed
 # pair). Each `S` is its own unknown, so the model needs no polarization basis.
-# An `AbstractSourceModel` says what `S` is; an `AbstractSourceStrategy` says
-# how the fit removes it.
+# An `AbstractSourceModel` says what `S` is; an `AbstractStrategy` says how the
+# fit removes the unknowns it does not report.
 
 """
     AbstractSourceModel
@@ -12,6 +12,15 @@ The model of the source terms of the bandpass and adhoc solves:
 [`ConstantSource`](@ref).
 """
 abstract type AbstractSourceModel end
+
+"""
+    ScanPower()
+
+The `power` of a [`ConstantSource`](@ref) fit to the data: one `P` per scan and
+pair of receptor types, such as `R` with `L`, shared by the scan's station
+pairs whatever their order. Needs [`MarginalizePhases`](@ref).
+"""
+struct ScanPower end
 
 """
     ConstantSource(power = nothing)
@@ -23,7 +32,8 @@ would show it at the RMS gain amplitude of its correlations, `T = a S` with
 per real part. `power` maps each source name to its `P` over
 `(AntennaPair, FeedPair)`, in the squared units of the visibilities, as
 [`source_power`](@ref) estimates it from data at the a priori calibration;
-every station pair and feed pair a scan fits must have an entry.
+every station pair and feed pair a scan fits must have an entry. With
+`power = `[`ScanPower`](@ref)`()` the solve fits `P` itself.
 
 A level that `S` absorbs from a station's gain amplitudes moves `a` with it, so
 the prior does not set the gains' level, and with `S` integrated out (or at its
@@ -35,7 +45,7 @@ expected signal-to-noise ratio `√(W P)` is small hardly informs the gains.
 The variances must be on the scale of the weights, which must be inverse
 variances of each visibility component ([`weight_scales`](@ref Gustavo.weight_scales)).
 """
-struct ConstantSource{P <: Union{Nothing, AbstractDict}} <: AbstractSourceModel
+struct ConstantSource{P <: Union{Nothing, ScanPower, AbstractDict}} <: AbstractSourceModel
     power::P
     function ConstantSource{P}(power) where {P}
         _check_source_power(power)
@@ -44,7 +54,7 @@ struct ConstantSource{P <: Union{Nothing, AbstractDict}} <: AbstractSourceModel
 end
 ConstantSource(power = nothing) = ConstantSource{typeof(power)}(power)
 
-_check_source_power(::Nothing) = nothing
+_check_source_power(::Union{Nothing, ScanPower}) = nothing
 function _check_source_power(power::AbstractDict)
     for (source, table) in power
         table isa AbstractDimArray && DimensionalData.hasdim(table, AntennaPair) && DimensionalData.hasdim(table, FeedPair) &&
@@ -57,12 +67,13 @@ function _check_source_power(power::AbstractDict)
 end
 
 """
-    AbstractSourceStrategy
+    AbstractStrategy
 
-How the bandpass and adhoc solves remove the source terms from their fit:
-[`MAPSource`](@ref) or [`MarginalizeSource`](@ref).
+How the bandpass and adhoc solves treat the source terms, and the adhoc solve
+the station phases: [`MAPSource`](@ref), [`MarginalizeSource`](@ref) or, for the
+adhoc solve, [`MarginalizePhases`](@ref).
 """
-abstract type AbstractSourceStrategy end
+abstract type AbstractStrategy end
 
 """
     MAPSource()
@@ -71,7 +82,7 @@ Each source term at its maximum a posteriori for any gains. Without a prior,
 that is its best fit, so the source terms are profiled out. For a
 [`ConstantSource`](@ref) the gains are those of [`MarginalizeSource`](@ref).
 """
-struct MAPSource <: AbstractSourceStrategy end
+struct MAPSource <: AbstractStrategy end
 
 """
     MarginalizeSource()
@@ -81,16 +92,61 @@ a [`ConstantSource`](@ref) the gains are those of [`MAPSource`](@ref): with
 the prior on the source term at the RMS gain amplitude, the volume of the
 integral does not depend on the gains.
 """
-struct MarginalizeSource <: AbstractSourceStrategy end
+struct MarginalizeSource <: AbstractStrategy end
 
-# Whether a solve can remove the source terms of `source` by `strategy`.
-_check_source_strategy(::AbstractSourceModel, ::AbstractSourceStrategy) = nothing
+"""
+    MarginalizePhases(; tolerance = 1.0e-2, max_sweeps = 500)
+
+The station phases of an adhoc solve averaged over their posterior, with the
+source terms integrated out, so the fit commits to no single phase track: at
+low signal-to-noise the most probable track is one of very many local maxima.
+For [`Adhoc`](@ref Gustavo.Adhoc) with a phase-only model whose phase prior is a
+first-order [`RandomWalkPrior`](@ref) without an `init` (the phase starts
+uniform on the circle), and a [`ConstantSource`](@ref) with a source power.
+
+The posterior is approximated by a product of one factor per phase track and
+one per source term, updated in turn from zero phases; each track is smoothed
+with von Mises densities. Each track's random-walk rate and each fitted source
+power are set to their most probable values given the factors. The reported
+phase is the mean direction of the track's factor. The fit stops once
+no baseline's `E[e^{iφ_a}]·E[e^{−iφ_b}]` moves by more than `tolerance` over a
+sweep, and warns after `max_sweeps`.
+
+On a weak scan the approximation can have several local solutions, and the order
+of the stations can decide which one the fit reaches; a poor one can lower the
+coherence below that of the uncorrected data.
+
+The weights must be inverse variances of each visibility component
+([`weight_scales`](@ref Gustavo.weight_scales)).
+"""
+struct MarginalizePhases <: AbstractStrategy
+    tolerance::Float64
+    max_sweeps::Int
+    function MarginalizePhases(tolerance, max_sweeps)
+        tolerance > 0 || throw(ArgumentError("MarginalizePhases: tolerance must be positive, got $tolerance"))
+        max_sweeps >= 1 || throw(ArgumentError("MarginalizePhases: max_sweeps must be at least 1, got $max_sweeps"))
+        return new(tolerance, max_sweeps)
+    end
+end
+MarginalizePhases(; tolerance = 1.0e-2, max_sweeps = 500) = MarginalizePhases(tolerance, max_sweeps)
+
+# Whether a solve can treat the source terms of `source` by `strategy`.
+_check_strategy(::AbstractSourceModel, ::AbstractStrategy) = nothing
+_check_strategy(::ConstantSource{ScanPower}, ::Union{MAPSource, MarginalizeSource}) = throw(
+    ArgumentError("a source power fit to the data, ScanPower(), needs strategy = MarginalizePhases()"),
+)
+_check_strategy(::ConstantSource{Nothing}, ::MarginalizePhases) = throw(
+    ArgumentError(
+        "MarginalizePhases needs a prior on the source terms: source = ConstantSource(ScanPower()), " *
+            "or ConstantSource(power) with a table of source powers",
+    ),
+)
 
 # The data `(; r, w)` over `(Scan, AntennaPair, FeedPair, cell)` with each
 # source term's cells reweighted as `source` and `strategy` remove it, with
 # `fields[i]` the source of the `i`th scan.
-function _source_weighted(source::AbstractSourceModel, strategy::AbstractSourceStrategy, fields, r, w)
-    _check_source_strategy(source, strategy)
+function _source_weighted(source::AbstractSourceModel, strategy::AbstractStrategy, fields, r, w)
+    _check_strategy(source, strategy)
     c = _term_weights(source, fields, w)
     isnothing(c) && return (; r, w)
     return (; r = DimensionalData.rebuild(r, parent(r) .* c), w = DimensionalData.rebuild(w, parent(w) .* c))
@@ -105,29 +161,29 @@ function _term_weights(source::ConstantSource, fields, w)
     length(fields) == size(w, Scan) || throw(
         DimensionMismatch("one source per scan is needed: $(length(fields)) sources for $(size(w, Scan)) scans"),
     )
-    power = source.power
     pairs_, feeds = lookup(w, AntennaPair), lookup(w, FeedPair)
     c = ones(real(eltype(w)), size(w, Scan), length(pairs_), length(feeds), 1)
     for (si, field) in zip(axes(c, 1), fields)
-        table = nothing
         for (bi, (a, b)) in pairs(pairs_), (fi, fp) in pairs(feeds)
             a == b && continue
             W = sum(x -> x > 0 ? x : zero(x), view(w, Scan(si), AntennaPair(bi), FeedPair(fi)))
             W > 0 || continue
-            if isnothing(table)
-                haskey(power, field) || throw(
-                    ArgumentError("the source power has no entry for source $field; it has $(join(keys(power), ", "))"),
-                )
-                table = power[field]
-            end
-            (a, b) in lookup(table, AntennaPair) && fp in lookup(table, FeedPair) || throw(
-                ArgumentError("the source power of $field has no entry for $(a)–$(b), feed pair $fp"),
-            )
-            WP = W * table[AntennaPair(At((a, b))), FeedPair(At(fp))]
+            WP = W * _table_power(source.power, field, (a, b), fp)
             c[si, bi, fi, 1] = WP / (1 + WP)
         end
     end
     return c
+end
+
+function _table_power(power::AbstractDict, field, (a, b), fp)
+    haskey(power, field) || throw(
+        ArgumentError("the source power has no entry for source $field; it has $(join(keys(power), ", "))"),
+    )
+    table = power[field]
+    (a, b) in lookup(table, AntennaPair) && fp in lookup(table, FeedPair) || throw(
+        ArgumentError("the source power of $field has no entry for $(a)–$(b), feed pair $fp"),
+    )
+    return table[AntennaPair(At((a, b))), FeedPair(At(fp))]
 end
 
 # ── The source power over a track ────────────────────────────────────────────
@@ -211,11 +267,16 @@ function _source_power(stats)
 end
 
 # The maximum over `a = √P ≥ 0` of `Σ log N(x; 2a², 4a⁴ + v)` plus the log of a
-# half-Cauchy density of scale `c` on `a`: the best of a grid from `c·10⁻⁴` to
-# `c·10³` and zero, refined by golden section between its neighbors.
+# half-Cauchy density of scale `c` on `a`, between `c·10⁻⁴` and `c·10³` or zero.
 function _power_map(x, v, c)
     f(a) = sum(((xs, vs),) -> -log(4a^4 + vs) / 2 - (xs - 2a^2)^2 / (2 * (4a^4 + vs)), zip(x, v)) - log1p((a / c)^2)
     grid = [0.0; c .* exp10.(range(-4, 3; length = 701))]
+    return _refined_argmax(f, grid)
+end
+
+# Where `f` is largest over `grid`, refined by golden section between that
+# point's neighbors.
+function _refined_argmax(f, grid)
     values_ = f.(grid)
     i = argmax(values_)
     lo, hi = grid[max(i - 1, 1)], grid[min(i + 1, length(grid))]

@@ -15,7 +15,7 @@ frequency segments, each entry covering its scan's first sample and its
 cell's first channel, and solved by [`solve_joint_gains!`](@ref), to which `kw`
 pass: a per-scan, per-station-pair, per-feed-pair source term, as `source`
 models it ([`AbstractSourceModel`](@ref)), is removed by `strategy`
-([`AbstractSourceStrategy`](@ref)), so the solve suits a resolved or polarized
+([`AbstractStrategy`](@ref)), so the solve suits a resolved or polarized
 calibrator, and the gauge fixes the
 phase each connected group of station gains leaves free. Solved phases are
 comparable only within such a group: where the graph splits (disjoint
@@ -33,7 +33,7 @@ the accumulators' types, or in the real type `eltype`; the steps are solved in
 """
 function solve_joint_bandpass!(
         scans, geom::DataGeometry, components; flat_span::Real = 0.01, eltype = nothing,
-        source::AbstractSourceModel = ConstantSource(), strategy::AbstractSourceStrategy = MAPSource(), kw...,
+        source::AbstractSourceModel = ConstantSource(), strategy::AbstractStrategy = MAPSource(), kw...,
     )
     isempty(scans) && return (; phase = [], amp = [], status = (; phase = Dict(), logamp = Dict()))
     cells = _frequency_cells(components, length(geom.channel_freqs))

@@ -435,7 +435,7 @@ validate_model(::JointSmoother, model) = _validate_bandpass_groups(model)
 
 function _solve_bandpass!(
         sm::JointSmoother, θ, results, setup; gauge::AbstractGauge, source::AbstractSourceModel = ConstantSource(),
-        strategy::AbstractSourceStrategy = MAPSource(), executor = SerialScheduler(),
+        strategy::AbstractStrategy = MAPSource(), executor = SerialScheduler(),
     )
     geom = setup.geom
     components = (; phase = _bandpass_components(setup, θ, :phase), logamp = _bandpass_components(setup, θ, :logamp))

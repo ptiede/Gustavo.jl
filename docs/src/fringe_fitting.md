@@ -792,6 +792,55 @@ info = signal_information(g)              # (Scan, AntennaName, Feed, Ti), peak 
 flag_low_signal!(g, info; below = 0.01)   # signal under a tenth of its best
 ```
 
+### Averaging over the phases
+
+On a weak scan the most probable phase track is one of very many local maxima,
+and it partly follows the noise. [`MarginalizePhases`](@ref) averages over the
+phase tracks instead. It fits a phase-only model whose phase is a random walk
+that starts uniform on the circle, and one source power ``P`` per scan and pair
+of receptor types:
+
+```julia
+scale_weights!(ms, weight_scales(ms))     # for each Measurement Set `ms` of `g`
+phase = RandomWalkPrior(; σ = LogNormal(log(0.17), 1.0))     # rad per √s
+fit(Adhoc(;
+    model = default_adhoc_model(; phase, logamp = nothing),
+    source = ConstantSource(ScanPower()),
+    strategy = MarginalizePhases(),
+), g)
+```
+
+The posterior over the phase tracks ``\phi_a`` and the source terms ``S_J`` is
+approximated by a product of one factor per track and one per source term.
+Given the others, track ``a`` sees at each AP the one complex number
+
+```math
+y_a(t) = \sum_{b,p} r^p_{ab}(t)\, \overline{\mathrm{E}[S^p_{ab}]}\,
+  \mathrm{E}\!\left[e^{i\phi_b(t)}\right], \qquad r = \sum w V ,
+```
+
+with ``r`` and ``S`` conjugated where ``a`` is the second station, through the
+log density ``\mathrm{Re}(\bar y_a e^{i\phi_a})``. A forward and a backward pass of
+von Mises densities along time then give ``\mathrm{E}[e^{i\phi_a(t)}]``. The random
+walk lowers a density's mean resultant length by ``e^{-\sigma^2\Delta t/2}``; taking
+the result as von Mises again is the passes' one approximation. Each track's
+``\sigma`` and each ``P`` are set to their most probable values in turn, from
+zero phases until the mean phase factor of every baseline is steady.
+
+The reported phase is the direction of ``\mathrm{E}[e^{i\phi_a}]``, and its length,
+from 0 where the data leave the phase unknown to 1 where it is certain, is in
+`sol.info.resultant`. A fitted ``P`` near zero means that the solve found no
+signal in those products (`sol.info.power`). A track's ``\sigma`` is a smoothing
+parameter: the data see only differences between stations.
+
+The approximate posterior can have several local solutions on a weak scan. The
+tracks are updated one station at a time, so the order of the stations can
+decide which one the fit reaches, and a poor one can lower the coherence below
+that of the uncorrected data. On weak scans, compare each baseline's
+scan-averaged amplitude before and after the correction. The fit raises the
+amplitudes of the data it used by following some of their noise, so products
+left out of the fit give the cleaner comparison.
+
 ### The gauge
 
 The data see only phase differences within an AP, so the priors hold each AP's
