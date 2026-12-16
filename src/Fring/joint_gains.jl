@@ -41,7 +41,10 @@ Hyperparameters given as densities are set to their type-II MAP by
 bounds; L-BFGS-B by default), stopping once the evidence a Newton step would
 still gain is below `hyper_tolerance` nats or after `max_hyper_iterations`
 iterations. The gauge then moves the phases along the freedoms the data leave,
-at least cost in prior energy.
+at least cost in prior energy. `warn_free = false` leaves out the warning of
+amplitudes that only the priors split. Without a phase component, the solve can
+start from the blocks' present parameters instead of the gains' own estimates,
+with chain `t` under the prior `start_priors(t)`, its hyperparameters resolved.
 
 Returns `(; phase, amp, gains, converged, stalled)`: per observable one
 `(; path, block, station, node, across, axis, windows, prior, pieces, values)`
@@ -58,10 +61,11 @@ function solve_joint_gains!(
         components, data, geom::DataGeometry;
         cover, gauge::AbstractGauge, max_iterations::Integer = 200, max_hyper_iterations::Integer = 100,
         tolerance::Real = 0.01, hyper_tolerance::Real = 5.0, linsolve = LinearSolve.KrylovJL_CG(; linesearch = true),
-        hyper_optimizer = LBFGSB(m = 20), executor = SerialScheduler(),
+        hyper_optimizer = LBFGSB(m = 20), executor = SerialScheduler(), warn_free::Bool = true,
+        start_priors = nothing,
     )
     (; ctx, priors, x, solved, sg, parts, hasdata, weight, observables) =
-        _joint_setup(components, data, geom; cover, max_iterations, tolerance, linsolve, executor)
+        _joint_setup(components, data, geom; cover, max_iterations, tolerance, linsolve, executor, start_priors)
     (; cells, fitted, tracks, params) = ctx
     hyper_converged, hyper_remaining = true, 0.0
     if !isempty(_estimated(ctx))
@@ -78,7 +82,7 @@ function solve_joint_gains!(
     hyper_converged || @warn "the hyperparameter fit of solve_joint_gains! stopped with $hyper_remaining nats of " *
         "log evidence left to gain, against a tolerance of $hyper_tolerance (max_hyper_iterations = $max_hyper_iterations)."
 
-    fitted.amp && _warn_free_amplitudes(cells, sg, geom)
+    (fitted.amp && warn_free) && _warn_free_amplitudes(cells, sg, geom)
 
     fitted.phase && _meet_phase_gauge!(params.phase, tracks.phase, priors.phase, gauge, cells, sg, components.phase)
     fitted.amp && _zero_amplitude_levels!(params.amp, tracks.amp, _gain_information(x, ctx))
@@ -136,11 +140,11 @@ function _gain_information(x, ctx)
 end
 
 # The structure of `solve_joint_gains!` up to its hyperparameter fit: the
-# station gains and cells, the chains, the start (each gain's estimate, the
-# branches, the seeded priors and the parameters nearest the estimates under
-# them), the solve's fixed structure `ctx` and buffers, and the MAP at the
-# seeded priors, `x` its station-gain values and `solved` its report.
-function _joint_setup(components, data, geom::DataGeometry; cover, max_iterations, tolerance, linsolve, executor)
+# station gains and cells, the chains, the start (`_start_from_estimates!`, or
+# the present parameters under `start_priors`), the solve's fixed structure
+# `ctx` and buffers, and the MAP at the starting priors, `x` its station-gain
+# values and `solved` its report.
+function _joint_setup(components, data, geom::DataGeometry; cover, max_iterations, tolerance, linsolve, executor, start_priors = nothing)
     (; r, w) = data
     sg = StationGains(components, length(geom.antennas), geom.nfeed, cover)
     ngains = length(sg.at)
@@ -161,7 +165,6 @@ function _joint_setup(components, data, geom::DataGeometry; cover, max_iteration
     end
     weight = _gain_weights(cells, ngains)
 
-    φ, ℓ = zeros(ngains), zeros(ngains)
     npairs = length(gain_pairs)
     accumulators = (;
         linearize = ChunkAccumulators(cells, zeros(npairs), zeros(ComplexF64, ngains), zeros(ngains)),
@@ -174,6 +177,32 @@ function _joint_setup(components, data, geom::DataGeometry; cover, max_iteration
         b = (; phase = zeros(ngains), amp = zeros(ngains)),
         profile = (; phase = (zeros(ngains), zeros(ngains)), amp = (zeros(ngains), zeros(ngains))),
     )
+    priors = if isnothing(start_priors)
+        _start_from_estimates!(
+            params, cells, parts, tracks, fitted, hasdata, weight, sg, geom, observables; buffers, accumulators, max_iterations, executor,
+        )
+    else
+        fitted.phase && throw(ArgumentError("solve_joint_gains!: start_priors applies to log-amplitudes alone, and a phase is fitted"))
+        map(p -> [start_priors(t) for t in p.gain_tracks], parts)
+    end
+
+    Hφ, hpos = _curvature_pattern(gain_pairs, ngains)
+    ctx = (;
+        cells, ngains, npairs, accumulators, fitted, tracks, Hφ, Hℓ = copy(Hφ), hpos, executor, systems = Dict{Symbol, Any}(), params, buffers,
+        krylov = (; phase = Ref{Any}(nothing), amp = Ref{Any}(nothing), joint = Ref{Any}(nothing)),
+    )
+    x = map(p -> p.J * p.θ, params)
+    solved = _profiled_map!(x, ctx, priors; tolerance, max_iterations, linsolve)
+    return (; ctx, priors, x, solved, sg, parts, hasdata, weight, observables)
+end
+
+# The start of `_joint_setup` from the data: each station gain's own estimate
+# given the others, the phases' 2π branches, the priors seeded on those
+# estimates, returned, and the parameters nearest the estimates under them,
+# written into `params`.
+function _start_from_estimates!(params, cells, parts, tracks, fitted, hasdata, weight, sg, geom, observables; buffers, accumulators, max_iterations, executor)
+    ngains, npairs = length(sg.at), length(buffers.lin.q)
+    φ, ℓ = zeros(ngains), zeros(ngains)
     gains_of(ℓ, φ) = _gains!(buffers.g, (; amp = ℓ, phase = φ))
     function linearized(ℓ, φ)
         g = gains_of(ℓ, φ)
@@ -244,15 +273,7 @@ function _joint_setup(components, data, geom::DataGeometry; cover, max_iteration
         _, wy = estimates[obs]
         params[obs].θ .= _start_parameters(params[obs], tracks[obs], priors[obs], x̂, wy)
     end
-
-    Hφ, hpos = _curvature_pattern(gain_pairs, ngains)
-    ctx = (;
-        cells, ngains, npairs, accumulators, fitted, tracks, Hφ, Hℓ = copy(Hφ), hpos, executor, systems = Dict{Symbol, Any}(), params, buffers,
-        krylov = (; phase = Ref{Any}(nothing), amp = Ref{Any}(nothing), joint = Ref{Any}(nothing)),
-    )
-    x = map(p -> p.J * p.θ, params)
-    solved = _profiled_map!(x, ctx, priors; tolerance, max_iterations, linsolve)
-    return (; ctx, priors, x, solved, sg, parts, hasdata, weight, observables)
+    return priors
 end
 
 # `y` with weights `w` over the station gains, followed by one entry per

@@ -73,8 +73,11 @@ _fits_adhoc_track(tc, strategy) =
     tc.term isa ConstantTerm && tc.Ti isa PerIntegration && tc.Frequency isa GlobalFrequency &&
     (tc.Feed isa PerFeed || tc.Feed isa SharedFeeds) && _adhoc_prior(tc, strategy)
 
-_adhoc_prior(tc, ::MarginalizePhases) = _circular_walk(tc)
-function _adhoc_prior(tc, ::AbstractStrategy)
+_adhoc_prior(tc, ::AbstractStrategy) = _joint_prior(tc)
+_adhoc_prior(tc, ::MarginalizePhases) = _circular_walk(tc) || _joint_prior(tc)
+
+# Whether `solve_joint_gains!` takes `tc`'s prior.
+function _joint_prior(tc)
     tc.prior isa IIDPrior && return true
     p = resolve_prior(tc)
     return p isa NamedTuple && keys(p) == (:Ti,) && _proper_prior(p.Ti)
@@ -178,7 +181,8 @@ components ([`default_adhoc_model`](@ref)) with `antennas` the station names.
 [`ScanPower`](@ref) groups the source terms; without it the feed numbers do.
 `kw` passes on to the joint solve ([`solve_joint_gains!`](@ref)), whose
 `tolerance` defaults here to 0.1: the fit stops once a cycle moves no gain by
-a tenth of its standard error. [`MarginalizePhases`](@ref) takes no `kw`.
+a tenth of its standard error. [`MarginalizePhases`](@ref) takes the
+`executor`, `hyper_optimizer` and `hyper_tolerance` of its log-amplitude fit.
 
 The model is `V_ab,p(t) = exp(η_na(t) + η_nb(t) + i(φ_na(t) − φ_nb(t)))·S_ab,p`
 with `S` per (station pair, feed pair) as `source` models it
@@ -239,8 +243,6 @@ function solve_adhoc(
     isnothing(blocks.logamp) || foreach(b -> _write_adhoc_values!(logamp, b, covered), blocks.logamp)
     return DimensionalData.DimStack((; phase, logamp, phase_prior = priors.phase, logamp_prior = priors.logamp, report...))
 end
-
-_solve_options(::AbstractStrategy, executor) = (; executor)
 
 # The type of each station's feed, such as "R", over `(feed, station)` in
 # `geom`'s numbering; empty where the group states none.
@@ -311,7 +313,7 @@ function adhoc_scan!(
     field = String(only(unique(only(XRadio.sources(ms)) for ms in values(group))))
     (; priors, report) = _solve_adhoc!(
         strategy, blocks, rbar, wbar, ti, geom, _gauge_for(gauge, setup.plans.phase.path);
-        source, field, receptors = _receptor_types(group, geom), _solve_options(strategy, executor)..., kw...,
+        source, field, receptors = _receptor_types(group, geom), executor, kw...,
     )
     return (; map(per_scan, priors)..., map(x -> DimensionalData.hasdim(x, Ti) ? x : per_scan(x), report)...)
 end

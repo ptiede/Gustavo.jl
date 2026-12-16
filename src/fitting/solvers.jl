@@ -90,23 +90,20 @@ The priors' hyperparameters are at their type-II MAP, fit on their Laplace
 evidence by `hyper_optimizer`, an [Optimization.jl](https://docs.sciml.ai/Optimization/stable/)
 optimizer that takes a gradient and bounds (L-BFGS-B by default), until a
 Newton step would gain less than `hyper_tolerance` nats of log evidence (5 by
-default). [`MarginalizePhases`](@ref) sets them in its own sweeps and takes
-neither option.
+default, and 0.1 with [`MarginalizePhases`](@ref), which sets the phase's in
+its own sweeps and only the log-amplitude's this way).
 """
 Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractStrategy, O} <: AbstractSolver
     model::M = Fring.default_adhoc_model()
     gauge::G = ZeroSumPhase()
     source::S = ConstantSource()
     strategy::T = MAPSource()
-    hyper_optimizer::O = strategy isa MarginalizePhases ? nothing : Fring.LBFGSB(m = 20)
-    hyper_tolerance::Union{Nothing, Float64} = strategy isa MarginalizePhases ? nothing : 5.0
+    hyper_optimizer::O = Fring.LBFGSB(m = 20)
+    hyper_tolerance::Float64 = strategy isa MarginalizePhases ? 0.1 : 5.0
     function Adhoc(model::M, gauge::G, source::S, strategy::T, hyper_optimizer::O, hyper_tolerance) where {M, G, S, T, O}
         _check_solver_gauge(gauge, model)
         Fring._check_strategy(source, strategy)
         Fring._check_adhoc_model(strategy, model)
-        strategy isa MarginalizePhases && !(isnothing(hyper_optimizer) && isnothing(hyper_tolerance)) && throw(
-            ArgumentError("Adhoc: MarginalizePhases does not use hyper_optimizer or hyper_tolerance"),
-        )
         return new{M, G, S, T, O}(model, gauge, source, strategy, hyper_optimizer, hyper_tolerance)
     end
 end
@@ -258,11 +255,8 @@ _group_setup(::Adhoc, ctx::SolveContext) = (; ctx.layout, plans = Fring._adhoc_p
 
 _solve_group(s::Adhoc, ctx::SolveContext, setup, group) = Fring.adhoc_scan!(
     ctx.θ, group, ctx.geom, setup, ctx.gauge;
-    executor = inner_executor(ctx.exec), s.source, s.strategy, _hyper_options(s, s.strategy)...,
+    executor = inner_executor(ctx.exec), s.source, s.strategy, s.hyper_optimizer, s.hyper_tolerance,
 )
-
-_hyper_options(s::Adhoc, ::AbstractStrategy) = (; s.hyper_optimizer, s.hyper_tolerance)
-_hyper_options(::Adhoc, ::MarginalizePhases) = (;)
 
 function solve(s::Adhoc, ctx::SolveContext)
     setup = _group_setup(s, ctx)

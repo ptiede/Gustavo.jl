@@ -44,7 +44,7 @@ using DifferentiationInterface: AutoSparse, AutoForwardDiff, prepare_jacobian, j
 using SparseConnectivityTracer: TracerSparsityDetector
 using SparseMatrixColorings: GreedyColoringAlgorithm
 import ForwardDiff
-using SpecialFunctions: besselix
+using Bessels: besseli0x, besseli1x
 
 include("Fring/search.jl")
 include("Fring/stationize.jl")

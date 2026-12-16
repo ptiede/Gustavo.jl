@@ -100,9 +100,10 @@ struct MarginalizeSource <: AbstractStrategy end
 The station phases of an adhoc solve averaged over their posterior, with the
 source terms integrated out, so the fit commits to no single phase track: at
 low signal-to-noise the most probable track is one of very many local maxima.
-For [`Adhoc`](@ref Gustavo.Adhoc) with a phase-only model whose phase prior is a
+For [`Adhoc`](@ref Gustavo.Adhoc) with a model whose phase prior is a
 first-order [`RandomWalkPrior`](@ref) without an `init` (the phase starts
-uniform on the circle), and a [`ConstantSource`](@ref) with a source power.
+uniform on the circle), and a [`ConstantSource`](@ref) with a source power. A
+log-amplitude component takes any prior that the other strategies do.
 
 The posterior is approximated by a product of one factor per phase track and
 one per source term, updated in turn from zero phases; each track is smoothed
@@ -111,6 +112,12 @@ power are set to their most probable values given the factors. The reported
 phase is the mean direction of the track's factor. The fit stops once
 no baseline's `E[e^{iφ_a}]·E[e^{−iφ_b}]` moves by more than `tolerance` over a
 sweep, and warns after `max_sweeps`.
+
+The log-amplitudes are at their most probable values given the averages over
+the phases and the source terms, with their priors' hyperparameters at their
+type-II MAP, started from constant amplitudes at the medians of the
+hyperpriors. Their fit and the phases' alternate until neither moves a
+correlation by more than `tolerance`.
 
 On a weak scan the approximation can have several local solutions, and the order
 of the stations can decide which one the fit reaches; a poor one can lower the

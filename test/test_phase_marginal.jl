@@ -4,7 +4,7 @@
 using Gustavo
 using Test
 using Random
-using Statistics: mean
+using Statistics: mean, std
 using Gustavo.DimensionalData: At, DimArray, Ti, dims, lookup
 using Distributions: LogNormal, Normal
 
@@ -174,6 +174,65 @@ end
     @test sort(unique(stored.power)) ≈ sort(unique(plain.power)) rtol = 0.05
 end
 
+# The log-amplitudes of `sol` and the truth `η` over `(station, feed, AP)`, each
+# track's mean over the APs taken out.
+centered(x) = x .- mean(x; dims = 3)
+with_amplitudes(; feed = SharedFeeds(), logamp = FRa.default_adhoc_logamp_prior()) = FRa.default_adhoc_model(; feed, phase = WALK, logamp)
+
+@testset "MarginalizePhases: constant amplitudes stay constant" begin
+    for seed in 1:3
+        rng = Xoshiro(seed)
+        screen = walk_screen(rng, 6, 300; step = 0.17)
+        r, w, names = adhoc_sums(screen; σ = 1 / 0.3, rng)
+        sol = marginal_adhoc(r, w, names; model = with_amplitudes())
+        @test std(centered(parent(sol.logamp))) < 0.03
+        alone = marginal_adhoc(r, w, names)
+        @test mean(amplitude_kept(sol, screen)) ≈ mean(amplitude_kept(alone, screen)) atol = 0.01
+    end
+end
+
+@testset "MarginalizePhases: log-amplitudes under every prior" begin
+    rng = Xoshiro(21)
+    nant, nap = 5, 240
+    screen = walk_screen(rng, nant, nap)
+    η = [0.3 * sin(2π * t / 80 + a + (f == 2)) for a in 1:nant, f in 1:2, t in 1:nap]
+    shared = repeat(η[:, 1:1, :], 1, 2, 1)
+    priors = (
+        FRa.default_adhoc_logamp_prior(), OUPrior(; scale = 30.0, σ = 0.3), IIDPrior(0.3),
+        RandomWalkPrior(; σ = LogNormal(log(0.02), 1.0), init = Normal(0.0, 0.5)),
+        CARMAPrior(; ar = (RealRoot(; scale = LogNormal(log(60.0), 1.0)), ComplexRoots(; period = 80.0, scale = 60.0)), σ = 0.3),
+    )
+    for logamp in priors, (feed, truth) in ((SharedFeeds(), shared), (PerFeed(), η))
+        r, w, names = adhoc_sums(screen; σ = 0.2, rng = Xoshiro(22), η = truth)
+        sol = marginal_adhoc(r, w, names; model = with_amplitudes(; feed, logamp))
+        @test std(centered(parent(sol.logamp)) .- centered(truth)) < 0.1
+        @test all(p -> typeof(p).name === typeof(logamp).name, sol.logamp_prior)
+        @test minimum(amplitude_kept(sol, screen)) > 0.98
+    end
+end
+
+@testset "MarginalizePhases: a station off source" begin
+    rng = Xoshiro(23)
+    screen = walk_screen(rng, 6, 300; step = 0.17)
+    η = zeros(size(screen))
+    η[2, :, 150:200] .= log(0.1)
+    r, w, names = adhoc_sums(screen; σ = 1.0, rng, η)
+    sol = marginal_adhoc(r, w, names; model = with_amplitudes())
+    ℓ = parent(sol.logamp)[:, 1, :]
+    @test mean(ℓ[2, 155:195]) < mean(ℓ[2, 1:140]) - 1
+    @test all(a -> abs(mean(ℓ[a, 155:195]) - mean(ℓ[a, 1:140])) < 0.2, [1, 3, 4, 5, 6])
+end
+
+@testset "MarginalizePhases: warnings with amplitudes" begin
+    r, w, names = adhoc_sums(walk_screen(Xoshiro(1), 4, 50); σ = 0.3)
+    model = with_amplitudes()
+    @test_logs (:warn, r"log-amplitudes are not fit") (:warn, r"did not converge in 4 sweeps") marginal_adhoc(
+        r, w, names; model, strategy = MarginalizePhases(; tolerance = 1.0e-12, max_sweeps = 4),
+    )
+    r, w, names = adhoc_sums(walk_screen(Xoshiro(2), 2, 50); σ = 0.1)
+    @test_logs (:warn, r"no odd loop") match_mode = :any marginal_adhoc(r, w, names; model)
+end
+
 @testset "MarginalizePhases: a track per feed" begin
     rng = Xoshiro(13)
     screen = walk_screen(rng, 5, 200; perfeed = true)
@@ -213,11 +272,10 @@ end
     @test_throws "needs a prior on the source terms" Adhoc(; model, strategy)
     @test_throws "needs strategy = MarginalizePhases()" Adhoc(; source, strategy = MarginalizeSource())
     @test_throws "needs strategy = MarginalizePhases()" Adhoc(; source)
-    @test_throws "fits station phases only" Adhoc(; model = FRa.default_adhoc_model(; phase = WALK), source, strategy)
+    @test_throws "`init` along Ti on the logamp" Adhoc(; model = FRa.default_adhoc_model(; phase = WALK, logamp = WALK), source, strategy)
     for phase in (FRa.default_adhoc_phase_prior(), RandomWalkPrior(; σ = 0.1, init = Normal()), RandomWalkPrior(; order = 2, σ = 0.1), IIDPrior(1.0))
         @test_throws "needs a first-order RandomWalkPrior without an `init`" Adhoc(; model = phase_only(; phase), source, strategy)
     end
-    @test_throws "does not use hyper_optimizer or hyper_tolerance" Adhoc(; model, source, strategy, hyper_tolerance = 5.0)
     bandpass = GainModel(; phase = (; bandpass = GainComponent(ConstantTerm(); Frequency = ChannelBlocks(1), Ti = PerScan(), prior = IIDPrior(10.0))))
     @test_throws "applies to Adhoc only" Bandpass(; model = bandpass, source, strategy)
     @test_throws "tolerance must be positive" MarginalizePhases(; tolerance = 0)
@@ -239,6 +297,8 @@ end
     @test all(p -> p isa RandomWalkPrior, sol.info.priors.phase)
     @test length(sol.info.power) == 2
     @test size(first(sol.info.power)) == (10, 4, 1)
+    both = fit(Adhoc(; model = with_amplitudes(; feed = PerFeed()), source = ConstantSource(ScanPower()), strategy = MarginalizePhases(), gauge = PinAntenna(1)), flat)
+    @test all(p -> p isa OUPrior, both.info.priors.logamp)
     # RR, LL and RL of the circular stations, and four products of A2.
     @test all(P -> length(unique(P)) == 7, sol.info.power)
     # The corrected visibilities are steady over each scan.

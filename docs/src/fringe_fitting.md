@@ -796,19 +796,27 @@ flag_low_signal!(g, info; below = 0.01)   # signal under a tenth of its best
 
 On a weak scan the most probable phase track is one of very many local maxima,
 and it partly follows the noise. [`MarginalizePhases`](@ref) averages over the
-phase tracks instead. It fits a phase-only model whose phase is a random walk
-that starts uniform on the circle, and one source power ``P`` per scan and pair
-of receptor types:
+phase tracks instead. The phase is a random walk that starts uniform on the
+circle, the log-amplitude takes any prior of the joint solve, and one source
+power ``P`` is fit per scan and pair of receptor types:
 
 ```julia
 scale_weights!(ms, weight_scales(ms))     # for each Measurement Set `ms` of `g`
 phase = RandomWalkPrior(; σ = LogNormal(log(0.17), 1.0))     # rad per √s
 fit(Adhoc(;
-    model = default_adhoc_model(; phase, logamp = nothing),
+    model = default_adhoc_model(; phase),     # logamp = nothing for phases alone
     source = ConstantSource(ScanPower()),
     strategy = MarginalizePhases(),
 ), g)
 ```
+
+The strategies differ in what they average over:
+
+| Strategy | Source terms | Phases | Log-amplitudes |
+|:---|:---|:---|:---|
+| [`MAPSource`](@ref) | most probable | most probable | most probable |
+| [`MarginalizeSource`](@ref) | averaged over | most probable | most probable |
+| [`MarginalizePhases`](@ref) | averaged over | averaged over | most probable |
 
 The posterior over the phase tracks ``\phi_a`` and the source terms ``S_J`` is
 approximated by a product of one factor per track and one per source term.
@@ -827,9 +835,21 @@ the result as von Mises again is the passes' one approximation. Each track's
 ``\sigma`` and each ``P`` are set to their most probable values in turn, from
 zero phases until the mean phase factor of every baseline is steady.
 
+The log-amplitudes are set to their most probable values given those averages:
+the joint solve fits them to the sums
+``c^p_{ab}\, r^p_{ab}\,\overline{\mathrm{E}[e^{i\phi_a}]}\,\mathrm{E}[e^{i\phi_b}]`` with
+weights ``c^p_{ab} w``, ``c = WP/(1+WP)`` and ``W = \sum w``, with ``S`` profiled out.
+That fit starts from constant amplitudes with the priors' hyperparameters at the
+medians of their hyperpriors, and alternates with the phases' until both are
+steady. On weak data the amplitudes stay near constant, so a station that loses
+the source for part of a scan may go unnoticed there.
+
 The reported phase is the direction of ``\mathrm{E}[e^{i\phi_a}]``, and its length,
 from 0 where the data leave the phase unknown to 1 where it is certain, is in
-`sol.info.resultant`. A fitted ``P`` near zero means that the solve found no
+`sol.info.resultant`. The phase is applied whatever that length is. The length can
+be too close to 1, since each track's factor takes the other tracks as
+independent: a station without signal can follow the noise and still report a
+high value. A fitted ``P`` near zero means that the solve found no
 signal in those products (`sol.info.power`). A track's ``\sigma`` is a smoothing
 parameter: the data see only differences between stations.
 

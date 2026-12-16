@@ -6,7 +6,9 @@
 # `S_J ~ CN(0, P)`, `P` per real part. The posterior is approximated by a
 # product of one factor per phase track and one per source term, each updated
 # in turn given the others (mean-field variational inference). A track's factor
-# is smoothed with von Mises messages, so no 2π branch is ever chosen.
+# is smoothed with von Mises messages, so no 2π branch is ever chosen. The
+# log-amplitudes, where the model has them, are at their most probable values
+# given those averages (`_fit_amplitudes!`).
 
 # The data of the phase tracks: the sums `r = Σ w·v` and `w` at AP `t`, those of
 # source term `j` in `ranges[j]`, which joins the tracks `ends[j]`; `terms[a]`
@@ -29,8 +31,8 @@ end
 # would lose digits.
 const _LARGE_CONCENTRATION = 1.0e3
 
-_log_besseli0(κ) = log(besselix(0, κ)) + κ
-_resultant_length(κ) = besselix(1, κ) / besselix(0, κ)
+_log_besseli0(κ) = log(besseli0x(κ)) + κ
+_resultant_length(κ) = besseli1x(κ) / besseli0x(κ)
 
 # The circular variance `−2 log A(κ)`: a wrapped normal step of variance `v`
 # adds `v` to it.
@@ -131,22 +133,24 @@ function _fit_power(N, W)
 end
 
 """
-    _marginalize_phases(cells::PhaseCells, Δt, priors, power, groups; tolerance, max_sweeps)
+    _marginalize_phases(cells::PhaseCells, Δt, priors, power, groups; tolerance, max_sweeps, start = nothing)
 
 Fit the phase tracks of `cells`, `Δt` the steps between its APs and `priors[a]`
 the first-order `RandomWalkPrior` of track `a`. `groups[j]` numbers the source
 power of source term `j`; `power` holds each one's value, or is `nothing` to fit
-them. Starts from zero phases, and ends once no
+them. Starts from zero phases, or from the result `start` of an earlier fit to
+the same tracks, and ends once no
 `E[e^{iφ_a}]·E[e^{−iφ_b}]` on the data moves by more than `tolerance` over a
 sweep.
 
 Returns `m[t, a] = E[e^{iφ_a(t)}]`, the random-walk rates `σ`, the `power`, and
 `converged` with the last `change` and the number of `sweeps`.
 """
-function _marginalize_phases(cells::PhaseCells, Δt, priors, power, groups; tolerance, max_sweeps)
+function _marginalize_phases(cells::PhaseCells, Δt, priors, power, groups; tolerance, max_sweeps, start = nothing)
     nt, ntrack, nterm = length(Δt) + 1, length(priors), length(cells.ends)
-    m, y, α = ones(ComplexF64, nt, ntrack), zeros(ComplexF64, nt), zeros(ComplexF64, nt)
-    logσ = float.(_start_rate.(priors))
+    y, α = zeros(ComplexF64, nt), zeros(ComplexF64, nt)
+    m = isnothing(start) ? ones(ComplexF64, nt, ntrack) : copy(start.m)
+    logσ = isnothing(start) ? float.(_start_rate.(priors)) : log.(start.σ)
     W = [sum(view(cells.w, rng)) for rng in cells.ranges]
     N = [_coherent_sum(cells, j, m) for j in 1:nterm]
     P = isnothing(power) ? zeros(maximum(groups)) : float.(power)
@@ -160,7 +164,7 @@ function _marginalize_phases(cells::PhaseCells, Δt, priors, power, groups; tole
     before = copy(m)
     baseline(x, j, t) = x[t, cells.ends[j][1]] * conj(x[t, cells.ends[j][2]])
     # The rates stay at their start until the tracks have left theirs.
-    warmup = 3
+    warmup = isnothing(start) ? 3 : 0
     change = Inf
     for sweep in 1:max_sweeps
         copyto!(before, m)
@@ -189,14 +193,64 @@ function _circular_walk(tc)
     return p isa NamedTuple && keys(p) == (:Ti,) && p.Ti isa RandomWalkPrior && p.Ti.order == 1 && isnothing(p.Ti.init)
 end
 
+# The expected log posterior over the log-amplitudes, at the source terms'
+# best factors, is `Σ_J c_J |N_J|²/2D_J` with `N_J = Σ r·conj(m_a)·m_b·e^{ℓ_a+ℓ_b}`,
+# `D_J = Σ w·e^{2(ℓ_a+ℓ_b)}` and `c_J = W P/(1 + W P)`: the joint solve's
+# objective with `S` profiled out, for the sums `c·r·conj(m_a)·m_b` and `c·w`.
+# `r0` holds the cells' sums as observed; `cells.r` takes them times each
+# cell's `e^{ℓ_a+ℓ_b}` over its RMS over the source term. Starts from the
+# parameters in `blocks`, under the priors of the fit `previous`, or at the
+# medians of their hyperpriors without one.
+function _fit_amplitudes!(cells::PhaseCells, r0, fit, groups, terms, blocks, rbar, ti, geom; previous, kw...)
+    baselines, products = dims(rbar, AntennaPair), dims(rbar, FeedPair)
+    plane = (Scan(1:1), baselines, products, dims(rbar, Ti))
+    r, w = zeros(ComplexF64, plane), zeros(Float64, plane)
+    for (j, rng) in pairs(cells.ranges)
+        (; pair, feeds) = terms[j]
+        WP = sum(view(cells.w, rng)) * fit.power[groups[j]]
+        c = WP / (1 + WP)
+        a, b = cells.ends[j]
+        for k in rng
+            t = cells.t[k]
+            r[1, pair, feeds, t] = c * r0[k] * conj(fit.m[t, a]) * fit.m[t, b]
+            w[1, pair, feeds, t] = c * cells.w[k]
+        end
+    end
+    key(chain) = (chain.block, chain.station, chain.node)
+    resolved = isnothing(previous) ? nothing : Dict(key(chain) => chain.prior for chain in previous.amp)
+    start_priors(t) = isnothing(resolved) ? _hyper_start(t.prior) : resolved[key(t.chain)]
+    amp = solve_joint_gains!(
+        (; phase = typeof(blocks)[], logamp = [blocks]), (; r, w), geom;
+        cover = [(t, 1) for _ in 1:1, t in ti], gauge = ZeroSumPhase(), start_priors, kw...,
+    )
+    (; sg) = amp.gains
+    station = Dict(n => i for (i, n) in pairs(geom.antennas))
+    function logamp(a, f, t)
+        n = sg.index[station[a], f, 1, t]
+        return iszero(n) || isnan(amp.gains.amp[n]) ? 0.0 : amp.gains.amp[n]
+    end
+    for (j, rng) in pairs(cells.ranges)
+        (a, b), (fa, fb) = lookup(baselines)[terms[j].pair], lookup(products)[terms[j].feeds]
+        g = [exp(logamp(a, fa, cells.t[k]) + logamp(b, fb, cells.t[k])) for k in rng]
+        g ./= sqrt(sum(view(cells.w, rng) .* g .^ 2) / sum(view(cells.w, rng)))
+        view(cells.r, rng) .= view(r0, rng) .* g
+    end
+    return amp
+end
+
 _check_adhoc_model(::AbstractStrategy, model) = nothing
 function _check_adhoc_model(::MarginalizePhases, model)
-    example = "default_adhoc_model(; phase = RandomWalkPrior(; σ = LogNormal(log(0.17), 1.0)), logamp = nothing)"
+    example = "default_adhoc_model(; phase = RandomWalkPrior(; σ = LogNormal(log(0.17), 1.0)))"
     trees = [(; model.phase, model.logamp); [Calibration.antenna_components(model, k) for k in keys(model.antennas)]]
     for tree in trees
-        isempty(Calibration._flatten_components(tree.logamp)) || throw(
-            ArgumentError("MarginalizePhases fits station phases only, and the model has a logamp component: use model = $example"),
-        )
+        for tc in Calibration._flatten_components(tree.logamp)
+            _joint_prior(tc) || throw(
+                ArgumentError(
+                    "MarginalizePhases needs an IIDPrior, or an OUPrior, a CARMAPrior or a RandomWalkPrior with an `init` " *
+                        "along Ti on the logamp, got $(tc.prior): use model = $example",
+                ),
+            )
+        end
         for tc in Calibration._flatten_components(tree.phase)
             _circular_walk(tc) || throw(
                 ArgumentError(
@@ -209,20 +263,38 @@ function _check_adhoc_model(::MarginalizePhases, model)
     return nothing
 end
 
-_solve_options(::MarginalizePhases, executor) = (;)
-
 function _solve_adhoc!(
         strategy::MarginalizePhases, blocks, rbar, wbar, ti, geom::DataGeometry, gauge::AbstractGauge;
-        source::ConstantSource, field, receptors,
+        source::ConstantSource, field, receptors, executor = SerialScheduler(), hyper_optimizer = LBFGSB(m = 20), hyper_tolerance = 0.1,
     )
     times = geom.times[ti]
     issorted(times; lt = <=) || throw(ArgumentError("MarginalizePhases: the APs' times must increase"))
     (; cells, tracks, terms) = _phase_cells(blocks.phase, rbar, wbar, geom)
     priors = [blocks.phase[t.block].plan.priors[t.station].Ti for t in tracks]
     power, groups = _term_powers(source, terms, rbar, field, receptors, geom)
-    fit = _marginalize_phases(cells, diff(times), priors, power, groups; strategy.tolerance, strategy.max_sweeps)
-    fit.converged || @warn "MarginalizePhases did not converge in $(fit.sweeps) sweeps: the last one moved a " *
-        "baseline's mean phase factor by $(fit.change), against a tolerance of $(strategy.tolerance)."
+    (; tolerance, max_sweeps) = strategy
+    fit = _marginalize_phases(cells, diff(times), priors, power, groups; tolerance, max_sweeps)
+    logamp = _unfit_priors(geom)
+    if !isnothing(blocks.logamp)
+        r0, left = copy(cells.r), max_sweeps - fit.sweeps
+        change, amp = Inf, nothing
+        while change > tolerance && fit.converged && left > 0
+            before = copy(cells.r)
+            amp = _fit_amplitudes!(
+                cells, r0, fit, groups, terms, blocks.logamp, rbar, ti, geom;
+                tolerance = 0.1, hyper_optimizer, hyper_tolerance, executor, previous = amp, warn_free = isnothing(amp),
+            )
+            change = maximum(((r, b, r0),) -> iszero(r0) ? 0.0 : abs(r - b) / abs(r0), zip(cells.r, before, r0))
+            fit = _marginalize_phases(cells, diff(times), priors, power, groups; tolerance, max_sweeps = left, start = fit)
+            left -= fit.sweeps
+            logamp = _fit_priors(amp.amp, blocks.logamp, geom, amp.gains.sg, amp.gains.amp)
+        end
+        isnothing(amp) && @warn "MarginalizePhases: the log-amplitudes are not fit, as the phases alone took all $max_sweeps sweeps."
+        (!isnothing(amp) && fit.converged && change > tolerance) && @warn "MarginalizePhases: the log-amplitudes did not settle in " *
+            "$max_sweeps sweeps: the last fit moved a correlation's gain by $change of itself, against a tolerance of $tolerance."
+    end
+    fit.converged || @warn "MarginalizePhases did not converge in $max_sweeps sweeps: the last one moved a " *
+        "baseline's mean phase factor by $(fit.change), against a tolerance of $tolerance."
 
     covered = falses(length(times), length(tracks))
     for (j, rng) in pairs(cells.ranges), a in cells.ends[j]
@@ -245,7 +317,7 @@ function _solve_adhoc!(
     end
     P = fill(NaN, dims(rbar, AntennaPair), dims(rbar, FeedPair))
     foreach((term, g) -> P[AntennaPair(term.pair), FeedPair(term.feeds)] = fit.power[g], terms, groups)
-    return (; priors = (; phase = prior, logamp = _unfit_priors(geom)), report = (; resultant, power = P))
+    return (; priors = (; phase = prior, logamp), report = (; resultant, power = P))
 end
 
 # The cells of the cross-correlations with weight, the tracks they reach as
