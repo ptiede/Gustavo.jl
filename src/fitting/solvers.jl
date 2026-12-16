@@ -18,8 +18,9 @@ against an explicit per-scan source coherence and so does not assume the
 calibrator is unresolved and unpolarized. That source coherence, one per
 scan, station pair and feed pair, is as `source` models it, an
 [`AbstractSourceModel`](@ref), and removed from the fit by `strategy`, an
-[`AbstractSourceStrategy`](@ref): profiled out by default, or integrated out
-under a prior with [`MarginalizeSource`](@ref). `gauge`, an
+[`AbstractSourceStrategy`](@ref): profiled out by default; with a source power
+([`ConstantSource`](@ref)), each term's data count by its expected
+signal-to-noise ratio. `gauge`, an
 [`AbstractGauge`](@ref), references the bandpass phase: `JointSmoother`
 moves the solved phases onto its constraints after the fit, along the phases
 the data leave free. A phase-only or amplitude-only model holds the other half
@@ -63,8 +64,9 @@ along time) form. Each scan is one joint solve ([`Fring.solve_joint_gains!`](@re
 of the scan's frequency-averaged visibilities, with the source coherence per
 station pair and feed pair as `source` models it, an
 [`AbstractSourceModel`](@ref), and removed from the fit by `strategy`, an
-[`AbstractSourceStrategy`](@ref) (profiled out by default, or integrated out
-under a prior with [`MarginalizeSource`](@ref)), and the priors' hyperparameters resolved per
+[`AbstractSourceStrategy`](@ref) (profiled out by default; with a source power,
+[`ConstantSource`](@ref), each term's data count by its expected
+signal-to-noise ratio), and the priors' hyperparameters resolved per
 (station, feed node, scan). The data see only the phase
 differences within an AP, so the priors hold each AP's common phase; `gauge`,
 an [`AbstractGauge`](@ref), then sets it, so the applied correction does not

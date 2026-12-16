@@ -16,21 +16,24 @@ abstract type AbstractSourceModel end
 """
     ConstantSource(power = nothing)
 
-Each source term constant over the scan. Without `power` it has no prior.
-With `power`, the source term as the data would show it at the scan's mean
-gain amplitudes, `e^m S` with `m` the weighted mean of `log|g_a g_b|` over its
-correlations, is a complex Gaussian of mean zero and variance `P` per real
-part. `power` maps each source name to its `P` over `(AntennaPair, FeedPair)`,
-in the squared units of the visibilities, as [`source_power`](@ref) estimates
-it from data at the a priori calibration; every station pair and feed pair a
-scan fits must have an entry. A level that `S` absorbs from a station's gain
-amplitudes moves `e^m` with it, so the prior does not set the gains' level.
-`P = 0` takes that source term as zero, so its data do not inform the gains.
+Each source term constant over the scan. Without `power` it has no prior, so
+each term counts as its data do. With `power`, the source term as the data
+would show it at the RMS gain amplitude of its correlations, `T = a S` with
+`a² = Σ w|g_a g_b|² / Σ w`, is a complex Gaussian of mean zero and variance `P`
+per real part. `power` maps each source name to its `P` over
+`(AntennaPair, FeedPair)`, in the squared units of the visibilities, as
+[`source_power`](@ref) estimates it from data at the a priori calibration;
+every station pair and feed pair a scan fits must have an entry.
+
+A level that `S` absorbs from a station's gain amplitudes moves `a` with it, so
+the prior does not set the gains' level, and with `S` integrated out (or at its
+maximum a posteriori) the fit is the profiled fit with each term's weights
+scaled by `W P/(1 + W P)`, `W = Σ w` the term's total weight: a term whose
+expected signal-to-noise ratio `√(W P)` is small hardly informs the gains.
+`P = 0` takes that source term as zero, so its data drop out.
 
 The variances must be on the scale of the weights, which must be inverse
 variances of each visibility component ([`weight_scales`](@ref Gustavo.weight_scales)).
-A weak source term then pulls on the gains in proportion to its expected
-signal-to-noise ratio, where one without a prior pulls as much as a strong one.
 """
 struct ConstantSource{P <: Union{Nothing, AbstractDict}} <: AbstractSourceModel
     power::P
@@ -64,54 +67,53 @@ abstract type AbstractSourceStrategy end
 """
     MAPSource()
 
-Each source term at its maximum a posteriori for any gains. For a source model
-without a prior, that is its best fit, so the source terms are profiled out;
-with one, the prior pulls each toward zero, and adds its energy to the
-objective.
+Each source term at its maximum a posteriori for any gains. Without a prior,
+that is its best fit, so the source terms are profiled out. For a
+[`ConstantSource`](@ref) the gains are those of [`MarginalizeSource`](@ref).
 """
 struct MAPSource <: AbstractSourceStrategy end
 
 """
     MarginalizeSource()
 
-Each source term integrated out of the fit under its source model's prior.
+Each source term integrated out of the fit under its source model's prior. For
+a [`ConstantSource`](@ref) the gains are those of [`MAPSource`](@ref): with
+the prior on the source term at the RMS gain amplitude, the volume of the
+integral does not depend on the gains.
 """
 struct MarginalizeSource <: AbstractSourceStrategy end
 
 # Whether a solve can remove the source terms of `source` by `strategy`.
 _check_source_strategy(::AbstractSourceModel, ::AbstractSourceStrategy) = nothing
-_check_source_strategy(::ConstantSource{Nothing}, ::MarginalizeSource) = throw(
-    ArgumentError(
-        "MarginalizeSource without a prior on the source terms is not implemented: give ConstantSource " *
-            "the source power, or use MAPSource to profile them out",
-    ),
-)
 
-_marginalizes(::MAPSource) = false
-_marginalizes(::MarginalizeSource) = true
-
-# The prior precision `λ = 1/P` of each source term of the data weights `w`,
-# over `w`'s `(Scan, AntennaPair, FeedPair)`, with `fields[i]` the source of
-# the `i`th scan; `nothing` where the source terms are profiled out. A source
-# term without data needs no entry in the source power.
-function _source_precision(source::AbstractSourceModel, strategy::AbstractSourceStrategy, fields, w)
+# The data `(; r, w)` over `(Scan, AntennaPair, FeedPair, cell)` with each
+# source term's cells reweighted as `source` and `strategy` remove it, with
+# `fields[i]` the source of the `i`th scan.
+function _source_weighted(source::AbstractSourceModel, strategy::AbstractSourceStrategy, fields, r, w)
     _check_source_strategy(source, strategy)
-    return _prior_precision(source, fields, w)
+    c = _term_weights(source, fields, w)
+    isnothing(c) && return (; r, w)
+    return (; r = DimensionalData.rebuild(r, parent(r) .* c), w = DimensionalData.rebuild(w, parent(w) .* c))
 end
 
-_prior_precision(::ConstantSource{Nothing}, fields, w) = nothing
-function _prior_precision(source::ConstantSource, fields, w)
+# The weight `W P/(1 + W P)` of each source term over `w`'s
+# `(Scan, AntennaPair, FeedPair)`, `W` its total weight, shaped to broadcast
+# over the cells; `nothing` without a prior. A source term without data needs
+# no entry in the source power.
+_term_weights(::ConstantSource{Nothing}, fields, w) = nothing
+function _term_weights(source::ConstantSource, fields, w)
     length(fields) == size(w, Scan) || throw(
         DimensionMismatch("one source per scan is needed: $(length(fields)) sources for $(size(w, Scan)) scans"),
     )
     power = source.power
     pairs_, feeds = lookup(w, AntennaPair), lookup(w, FeedPair)
-    λ = zeros(size(w, Scan), length(pairs_), length(feeds))
-    for (si, field) in zip(axes(λ, 1), fields)
+    c = ones(real(eltype(w)), size(w, Scan), length(pairs_), length(feeds), 1)
+    for (si, field) in zip(axes(c, 1), fields)
         table = nothing
         for (bi, (a, b)) in pairs(pairs_), (fi, fp) in pairs(feeds)
             a == b && continue
-            any(>(0), view(w, Scan(si), AntennaPair(bi), FeedPair(fi))) || continue
+            W = sum(x -> x > 0 ? x : zero(x), view(w, Scan(si), AntennaPair(bi), FeedPair(fi)))
+            W > 0 || continue
             if isnothing(table)
                 haskey(power, field) || throw(
                     ArgumentError("the source power has no entry for source $field; it has $(join(keys(power), ", "))"),
@@ -121,10 +123,11 @@ function _prior_precision(source::ConstantSource, fields, w)
             (a, b) in lookup(table, AntennaPair) && fp in lookup(table, FeedPair) || throw(
                 ArgumentError("the source power of $field has no entry for $(a)–$(b), feed pair $fp"),
             )
-            λ[si, bi, fi] = inv(table[AntennaPair(At((a, b))), FeedPair(At(fp))])
+            WP = W * table[AntennaPair(At((a, b))), FeedPair(At(fp))]
+            c[si, bi, fi, 1] = WP / (1 + WP)
         end
     end
-    return λ
+    return c
 end
 
 # ── The source power over a track ────────────────────────────────────────────

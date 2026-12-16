@@ -7,13 +7,12 @@
 # other axis and parameter; an `IIDPrior` is a term `θ²/2σ²` per parameter.
 # Every fitted component carries a prior whose curvature is positive in every
 # direction, so the posterior has one mode. The source term `S` per (scan,
-# station pair, feed pair) is profiled out, or integrated out under a Gaussian
-# prior, as in the bandpass engine (bandpass_map.jl). The phase the data leave
-# free on each connected group of station gains is fixed after the fit by the
-# gauge (`_meet_phase_gauge!`).
+# station pair, feed pair) is profiled out as in the bandpass engine
+# (bandpass_map.jl). The phase the data leave free on each connected group of
+# station gains is fixed after the fit by the gauge (`_meet_phase_gauge!`).
 
 """
-    solve_joint_gains!(components, data, geom::DataGeometry; cover, gauge, precision = nothing, marginal = true, kw...) -> NamedTuple
+    solve_joint_gains!(components, data, geom::DataGeometry; cover, gauge, kw...) -> NamedTuple
 
 Fit the parameters of the fitted `components` (`(; phase, logamp)`, each a
 vector of components, each the station blocks [`antenna_blocks`](@ref)
@@ -30,15 +29,8 @@ and at most one component per (station, observable) carries one along each
 axis.
 
 The model is `V = g_a·S·conj(g_b)` with `g = exp(ℓ + iφ)` the station gains and
-`S` per scan, station pair and feed pair. `precision`, over `data`'s `(Scan,
-AntennaPair, FeedPair)`, is each `S`'s prior precision `λ`: where it is `0`, or
-without `precision`, `S` is profiled out; where it is positive, `S` has a
-complex Gaussian prior of variance `1/λ` per real part at the mean gain
-amplitude of its cells, in the units of the visibilities `r/w`, which needs `w`
-to be the inverse variance of each real part. `marginal` integrates such an `S`
-out; without it, `S` is at its maximum a posteriori. `Inf` takes that `S` as
-zero. The start estimates
-the station gains alone (rounds of each gain's estimate given the others), puts
+`S` per scan, station pair and feed pair profiled out. The start estimates the
+station gains alone (rounds of each gain's estimate given the others), puts
 each phase chain on its most probable 2π branches (a sample that several
 station gains share, as a per-scan component splits them, at their mean), and
 solves for the
@@ -66,10 +58,10 @@ function solve_joint_gains!(
         components, data, geom::DataGeometry;
         cover, gauge::AbstractGauge, max_iterations::Integer = 200, max_hyper_iterations::Integer = 100,
         tolerance::Real = 0.01, hyper_tolerance::Real = 5.0, linsolve = LinearSolve.KrylovJL_CG(; linesearch = true),
-        hyper_optimizer = LBFGSB(m = 20), executor = SerialScheduler(), precision = nothing, marginal::Bool = true,
+        hyper_optimizer = LBFGSB(m = 20), executor = SerialScheduler(),
     )
     (; ctx, priors, x, solved, sg, parts, hasdata, weight, observables) =
-        _joint_setup(components, data, geom; cover, max_iterations, tolerance, linsolve, executor, precision, marginal)
+        _joint_setup(components, data, geom; cover, max_iterations, tolerance, linsolve, executor)
     (; cells, fitted, tracks, params) = ctx
     hyper_converged, hyper_remaining = true, 0.0
     if !isempty(_estimated(ctx))
@@ -148,12 +140,12 @@ end
 # branches, the seeded priors and the parameters nearest the estimates under
 # them), the solve's fixed structure `ctx` and buffers, and the MAP at the
 # seeded priors, `x` its station-gain values and `solved` its report.
-function _joint_setup(components, data, geom::DataGeometry; cover, max_iterations, tolerance, linsolve, executor, precision = nothing, marginal::Bool = true)
+function _joint_setup(components, data, geom::DataGeometry; cover, max_iterations, tolerance, linsolve, executor)
     (; r, w) = data
     sg = StationGains(components, length(geom.antennas), geom.nfeed, cover)
     ngains = length(sg.at)
     edge, gain_pairs = _gain_edges(r, sg.index, geom.antennas)
-    cells = BandpassCells(r, w, edge, gain_pairs; nchunks = max_tasks(executor), precision, marginal)
+    cells = BandpassCells(r, w, edge, gain_pairs; nchunks = max_tasks(executor))
     hasdata = falses(ngains)
     foreach(k -> hasdata[cells.na[k]] = hasdata[cells.nb[k]] = true, eachindex(cells.na))
     any(hasdata) || throw(ArgumentError("solve_joint_gains!: no station gain has data to fit."))
@@ -189,11 +181,11 @@ function _joint_setup(components, data, geom::DataGeometry; cover, max_iteration
         return _linearize(g, S, cells, ngains, npairs, executor, accumulators.linearize, buffers.lin)
     end
     # Each station gain starts at its own estimate given the others and `S`,
-    # repeated with `S` re-solved until a round lowers the objective by less
-    # than 10⁻⁵ of itself; every second round takes the mean of the last two, which keeps the
+    # repeated with `S` re-solved until a round lowers χ² by less than 10⁻⁵ of
+    # itself; every second round takes the mean of the last two, which keeps the
     # rounds from oscillating (Salvini & Wijnholds 2014). `S` absorbs a constant
     # on any track, so each round takes the mean out of each log-amplitude chain.
-    O = _profiled_objective(gains_of(ℓ, φ), cells, executor)
+    χ2 = _profiled_chi2(gains_of(ℓ, φ), cells, executor)
     for round in 1:max_iterations
         lin = linearized(ℓ, φ)
         ℓ0, φ0 = copy(ℓ), copy(φ)
@@ -209,8 +201,8 @@ function _joint_setup(components, data, geom::DataGeometry; cover, max_iteration
             moved = filter(n -> hasdata[n], t.members)
             isempty(moved) || (ℓ[moved] .-= sum(view(ℓ, moved)) / length(moved))
         end
-        O, O_before = _profiled_objective(gains_of(ℓ, φ), cells, executor), O
-        O_before - O < 1.0e-5 * O && break
+        χ2, χ2_before = _profiled_chi2(gains_of(ℓ, φ), cells, executor), χ2
+        χ2_before - χ2 < 1.0e-5 * χ2 && break
     end
     if fitted.phase
         _align_feed_delays!(φ, ℓ, cells, [n[2] for n in sg.at], [geom.channel_freqs[n[3][2]] for n in sg.at])

@@ -39,8 +39,8 @@ function solve_joint_bandpass!(
     cells = _frequency_cells(components, length(geom.channel_freqs))
     r, w = _reduce_all_scans(scans, cells; eltype)
     cover = [(sc.ti, first(chans)) for sc in scans, chans in cells]
-    precision = _source_precision(source, strategy, (sc.source for sc in scans), w)
-    fits = solve_joint_gains!(components, (; r, w), geom; cover, precision, marginal = _marginalizes(strategy), kw...)
+    data = _source_weighted(source, strategy, (sc.source for sc in scans), r, w)
+    fits = solve_joint_gains!(components, data, geom; cover, kw...)
     (; sg) = fits.gains
     status = (;
         phase = _window_status(components.phase, sg.params.phase, sg.J.phase, fits.gains.phase, geom, flat_span),

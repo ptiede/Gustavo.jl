@@ -748,7 +748,9 @@ station), ``n(f) = f`` under `PerFeed`. For baseline ``(a,b)`` and feed pair
 ```
 
 with one source coherence ``S^p_{ab}``, constant over the scan, per baseline
-and feed pair. ``S`` is profiled out of the likelihood, so everything constant
+and feed pair. ``S`` is profiled out of the likelihood (with a source power,
+each product's data count by its expected signal-to-noise ratio; see
+[The bandpass posterior](@ref bandpass-posterior)), so everything constant
 that a product adds to the station difference lands in it rather than in the
 station gains: source structure and closure phase, the source's polarization
 (EVPA), leakage, constant offsets between feeds, and the source's flux. A

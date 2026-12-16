@@ -128,11 +128,11 @@ function _solve_adhoc!(
         y = permutedims(x, cell_dims)
         DimArray(reshape(parent(y), 1, size(y)...), (Scan(1:1), DimensionalData.dims(y)...))
     end
-    precision = _source_precision(source, strategy, [field], w)
+    data = _source_weighted(source, strategy, [field], r, w)
     amp = !isnothing(blocks.logamp)
     fits = solve_joint_gains!(
-        (; phase = [blocks.phase], logamp = amp ? [blocks.logamp] : typeof(blocks.phase)[]), (; r, w), geom;
-        cover = [(t, 1) for _ in 1:1, t in ti], gauge, tolerance, precision, marginal = _marginalizes(strategy), kw...,
+        (; phase = [blocks.phase], logamp = amp ? [blocks.logamp] : typeof(blocks.phase)[]), data, geom;
+        cover = [(t, 1) for _ in 1:1, t in ti], gauge, tolerance, kw...,
     )
     (; sg) = fits.gains
     return (;

@@ -523,6 +523,27 @@ along frequency. With ``u_c = g_a \bar g_b`` over the cells ``c`` of ``J`` and
 \chi^2_J(g) = \sum_c \frac{|r_c|^2}{w_c} - \frac{\big|\sum_c \bar u_c r_c\big|^2}{\sum_c w_c |u_c|^2}.
 ```
 
+With a source power ([`ConstantSource`](@ref)), each source term has a prior:
+``T_J = a_J S_J``, the source term at the RMS gain amplitude
+``a_J^2 = \sum_c w_c |u_c|^2 / \sum_c w_c`` of its cells, is a complex Gaussian
+of variance ``P_J`` per real part. ``a_J`` moves with any constant that ``S_J``
+absorbs from the gains, so the prior does not set the gains' level, and the
+volume of the integral over ``S_J`` does not depend on the gains. Integrated out
+([`MarginalizeSource`](@ref)) or at its maximum a posteriori
+([`MAPSource`](@ref)), ``S_J`` leaves ``c_J \chi^2_J(g) / 2`` in the objective,
+up to a constant, with
+
+```math
+c_J = \frac{W_J P_J}{1 + W_J P_J}, \qquad W_J = \sum_c w_c.
+```
+
+``W_J P_J`` is the term's expected signal-to-noise ratio squared at the a priori
+calibration, so a strong term counts in full and a weak one, such as a
+cross-hand product of a weakly polarized source, hardly at all. The solve is
+the profiled one with each term's weights and sums scaled by ``c_J``, which
+needs the weights to be inverse variances of each visibility component
+([`weight_scales`](@ref Gustavo.weight_scales)).
+
 ### [What the data leave free](@id bandpass-gauge)
 
 Two kinds of shift leave every ``\chi^2_J`` unchanged:
