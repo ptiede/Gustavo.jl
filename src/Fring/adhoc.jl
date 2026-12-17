@@ -19,7 +19,8 @@
 # the common phase and the gauge sets it after the fit.
 
 """
-    default_adhoc_model(; feed = SharedFeeds(), phase = default_adhoc_phase_prior(),
+    default_adhoc_model(; strategy = MarginalizePhases(), feed = SharedFeeds(),
+                        phase = default_adhoc_phase_prior(strategy),
                         logamp = default_adhoc_logamp_prior()) -> GainModel
 
 The default [`Adhoc`](@ref Gustavo.Adhoc) model: one per-AP constant phase and
@@ -31,10 +32,13 @@ inter-feed phase in any feed basis, where a `PerFeed()` solve lets per-AP noise
 differ between feeds and so scatters the inter-feed phase. `PerFeed()` fits
 each feed's own tracks when the per-feed structure is real.
 
-`phase` and `logamp` are the components' priors: by default [`OUPrior`](@ref)s
-along time with weakly informative hyperpriors ([`default_adhoc_phase_prior`](@ref),
-[`default_adhoc_logamp_prior`](@ref)); `logamp = nothing` leaves the logamp
-out, a phase-only model. Any prior the joint solve accepts will do: an
+`phase` and `logamp` are the components' priors along time, with weakly
+informative hyperpriors: by default the phase prior `strategy` takes
+([`default_adhoc_phase_prior`](@ref)) and an [`OUPrior`](@ref) on the
+log-amplitude ([`default_adhoc_logamp_prior`](@ref)); `logamp = nothing` leaves
+the logamp out, a phase-only model. Under [`MarginalizePhases`](@ref) the phase
+prior is a first-order [`RandomWalkPrior`](@ref) without an `init`. Otherwise,
+and for the log-amplitude, any prior the joint solve accepts will do: an
 `IIDPrior` fits every AP on its own, and a state-space prior along `Ti` must
 have a proper start (an `OUPrior`, a `CARMAPrior`, or a `RandomWalkPrior` with
 an `init`).
@@ -43,20 +47,25 @@ The adhoc stage solves exactly one phase component and at most one logamp
 component.
 """
 function default_adhoc_model(;
-        feed::AbstractFeedTying = SharedFeeds(), phase = default_adhoc_phase_prior(), logamp = default_adhoc_logamp_prior(),
+        strategy::AbstractStrategy = MarginalizePhases(), feed::AbstractFeedTying = SharedFeeds(),
+        phase = default_adhoc_phase_prior(strategy), logamp = default_adhoc_logamp_prior(),
     )
     component(prior) = GainComponent(ConstantTerm(); Ti = PerIntegration(), Feed = feed, prior)
     return GainModel(; phase = (; adhoc = component(phase)), logamp = isnothing(logamp) ? (;) : (; adhoc = component(logamp)))
 end
 
 """
-    default_adhoc_phase_prior() -> OUPrior
+    default_adhoc_phase_prior(strategy = MarginalizePhases()) -> AbstractPrior
 
-The default prior of the adhoc phase along time: an [`OUPrior`](@ref) whose
-`scale` has a `LogNormal` hyperprior with median 10 s and whose `σ` has one
-with median 0.3 rad, each with log-standard deviation 1.
+The default prior of the adhoc phase along time under `strategy`. For
+[`MarginalizePhases`](@ref), a first-order [`RandomWalkPrior`](@ref) that starts
+uniform on the circle, whose `σ` has a `LogNormal` hyperprior with median
+0.17 rad per √s. Otherwise an [`OUPrior`](@ref) whose `scale` has a `LogNormal`
+hyperprior with median 10 s and whose `σ` has one with median 0.3 rad. Each
+hyperprior has log-standard deviation 1.
 """
-default_adhoc_phase_prior() = OUPrior(; scale = LogNormal(log(10.0), 1.0), σ = LogNormal(log(0.3), 1.0))
+default_adhoc_phase_prior(::MarginalizePhases = MarginalizePhases()) = RandomWalkPrior(; σ = LogNormal(log(0.17), 1.0))
+default_adhoc_phase_prior(::AbstractStrategy) = OUPrior(; scale = LogNormal(log(10.0), 1.0), σ = LogNormal(log(0.3), 1.0))
 
 """
     default_adhoc_logamp_prior() -> OUPrior
@@ -170,8 +179,9 @@ _unfit_priors(geom) = DimArray(
 )
 
 """
-    solve_adhoc(rbar, wbar, antennas; gauge, model = default_adhoc_model(), source = ConstantSource(),
-                strategy = MAPSource(), field = nothing, receptors = nothing, kw...) -> DimStack
+    solve_adhoc(rbar, wbar, antennas; gauge, strategy = MarginalizePhases(),
+                model = default_adhoc_model(; strategy), source = default_source(strategy),
+                field = nothing, receptors = nothing, kw...) -> DimStack
 
 The per-AP station gains of one scan: `rbar = Σ w·v` and `wbar = Σ w`, the
 weighted sums of the residual visibilities over frequency, over `AntennaPair`,
@@ -212,8 +222,8 @@ function solve_adhoc(
         rbar::DimensionalData.AbstractDimArray{<:Complex, 3},
         wbar::DimensionalData.AbstractDimArray{<:Real, 3},
         antennas::AbstractVector;
-        gauge::AbstractGauge, model::GainModel = default_adhoc_model(), source::AbstractSourceModel = ConstantSource(),
-        strategy::AbstractStrategy = MAPSource(), field = nothing, receptors = nothing, kw...,
+        gauge::AbstractGauge, strategy::AbstractStrategy = MarginalizePhases(), model::GainModel = default_adhoc_model(; strategy),
+        source::AbstractSourceModel = default_source(strategy), field = nothing, receptors = nothing, kw...,
     )
     _check_strategy(source, strategy)
     _check_adhoc_model(strategy, model)
@@ -278,7 +288,8 @@ end
 
 """
     adhoc_scan!(θ, group::XRadio.ProcessingSet, geom::DataGeometry, setup, gauge;
-                executor = SerialScheduler(), source = ConstantSource(), strategy = MAPSource(), kw...) -> NamedTuple
+                executor = SerialScheduler(), strategy = MarginalizePhases(), source = default_source(strategy),
+                kw...) -> NamedTuple
 
 The adhoc solve of one scan group, on data already gain-corrected: sum the
 per-(station pair, feed pair, AP) inverse-variance residual over every band
@@ -299,7 +310,7 @@ with no unflagged cross-correlation keeps its θ entries, with a warning, and ev
 """
 function adhoc_scan!(
         θ, group::XRadio.ProcessingSet, geom::DataGeometry, setup, gauge;
-        executor = SerialScheduler(), source::AbstractSourceModel = ConstantSource(), strategy::AbstractStrategy = MAPSource(), kw...,
+        executor = SerialScheduler(), strategy::AbstractStrategy = MarginalizePhases(), source::AbstractSourceModel = default_source(strategy), kw...,
     )
     (; rbar, wbar, ti) = _ap_sums(group, geom; executor)
     t0 = minimum(gti -> geom.times[gti], ti)

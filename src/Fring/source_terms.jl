@@ -137,6 +137,16 @@ struct MarginalizePhases <: AbstractStrategy
 end
 MarginalizePhases(; tolerance = 1.0e-2, max_sweeps = 500) = MarginalizePhases(tolerance, max_sweeps)
 
+"""
+    default_source(strategy) -> AbstractSourceModel
+
+The source model a solve takes by default under `strategy`:
+`ConstantSource(ScanPower())` for [`MarginalizePhases`](@ref), which needs a
+source power, and `ConstantSource()` otherwise.
+"""
+default_source(::AbstractStrategy) = ConstantSource()
+default_source(::MarginalizePhases) = ConstantSource(ScanPower())
+
 # Whether a solve can treat the source terms of `source` by `strategy`.
 _check_strategy(::AbstractSourceModel, ::AbstractStrategy) = nothing
 _check_strategy(::ConstantSource{ScanPower}, ::Union{MAPSource, MarginalizeSource}) = throw(

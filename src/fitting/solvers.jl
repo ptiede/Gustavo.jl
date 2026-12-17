@@ -53,22 +53,25 @@ Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge, S <: AbstractSou
 end
 
 """
-    Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), source = ConstantSource(),
-          strategy = MAPSource(), hyper_optimizer, hyper_tolerance)
+    Adhoc(; strategy = MarginalizePhases(), model = default_adhoc_model(; strategy),
+          gauge = ZeroSumPhase(), source = default_source(strategy), hyper_optimizer, hyper_tolerance)
 
 The per-integration station-gain stage (adhoc): solves each scan's per-AP
 station phases and log-amplitudes on the fringe/bandpass residual. What is fit
 is `model`, a [`GainModel`](@ref) holding the adhoc phase component, an
 optional adhoc logamp component, and their priors — see
-[`Fring.default_adhoc_model`](@ref) for the default (feed-common, OU priors
-along time) form. Each scan is one joint solve ([`Fring.solve_joint_gains!`](@ref))
-of the scan's frequency-averaged visibilities, with the source coherence per
-station pair and feed pair as `source` models it, an
-[`AbstractSourceModel`](@ref), and removed from the fit by `strategy`, an
-[`AbstractStrategy`](@ref) (profiled out by default; with a source power,
-[`ConstantSource`](@ref), each term's data count by its expected
-signal-to-noise ratio), and the priors' hyperparameters resolved per
-(station, feed node, scan). The data see only the phase
+[`Fring.default_adhoc_model`](@ref) for the default (feed-common, priors along
+time) form. Each scan is fit on its frequency-averaged visibilities, with the
+source coherence per station pair and feed pair as `source` models it, an
+[`AbstractSourceModel`](@ref), and treated by `strategy`, an
+[`AbstractStrategy`](@ref), with the priors' hyperparameters resolved per
+(station, feed node, scan). By default ([`MarginalizePhases`](@ref)) the fit
+averages over the station phases and the source terms, with one source power
+per scan and pair of receptor types fit to the data, which needs the weights to
+be inverse variances ([`weight_scales`](@ref Gustavo.weight_scales)).
+`strategy = MAPSource()` instead takes the most probable phase tracks, each
+scan one joint solve ([`Fring.solve_joint_gains!`](@ref)) with the source terms
+profiled out, under the model and source that strategy takes by default. The data see only the phase
 differences within an AP, so the priors hold each AP's common phase; `gauge`,
 an [`AbstractGauge`](@ref), then sets it, so the applied correction does not
 depend on it: `PinAntenna` holds the reference at 0, and `ZeroSumPhase`
@@ -83,8 +86,8 @@ first AP epoch (`nothing` where not fit). With [`MarginalizePhases`](@ref),
 which averages over the station phases instead of taking their most probable
 track, it also holds `resultant`, the mean resultant length `|E[e^{iφ}]|` of
 each phase over `(AntennaName, Feed, Ti)`, from 0 where the data leave it
-unknown to 1 where it is certain, and `power`, one array of source powers over
-`(AntennaPair, FeedPair, Ti)` per scan.
+unknown to 1 where it is certain, and `power`, the source powers over
+`(AntennaPair, FeedPair, Ti)`, `NaN` where a scan has no such product.
 
 The priors' hyperparameters are at their type-II MAP, fit on their Laplace
 evidence by `hyper_optimizer`, an [Optimization.jl](https://docs.sciml.ai/Optimization/stable/)
@@ -93,13 +96,13 @@ Newton step would gain less than `hyper_tolerance` nats of log evidence (5 by
 default, and 0.1 with [`MarginalizePhases`](@ref), which sets the phase's in
 its own sweeps and only the log-amplitude's this way).
 """
-Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractStrategy, O} <: AbstractSolver
-    model::M = Fring.default_adhoc_model()
-    gauge::G = ZeroSumPhase()
-    source::S = ConstantSource()
-    strategy::T = MAPSource()
-    hyper_optimizer::O = Fring.LBFGSB(m = 20)
-    hyper_tolerance::Float64 = strategy isa MarginalizePhases ? 0.1 : 5.0
+struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractStrategy, O} <: AbstractSolver
+    model::M
+    gauge::G
+    source::S
+    strategy::T
+    hyper_optimizer::O
+    hyper_tolerance::Float64
     function Adhoc(model::M, gauge::G, source::S, strategy::T, hyper_optimizer::O, hyper_tolerance) where {M, G, S, T, O}
         _check_solver_gauge(gauge, model)
         Fring._check_strategy(source, strategy)
@@ -107,6 +110,11 @@ Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: AbstractSource
         return new{M, G, S, T, O}(model, gauge, source, strategy, hyper_optimizer, hyper_tolerance)
     end
 end
+Adhoc(;
+    strategy = MarginalizePhases(), model = Fring.default_adhoc_model(; strategy), gauge = ZeroSumPhase(),
+    source = Fring.default_source(strategy), hyper_optimizer = Fring.LBFGSB(m = 20),
+    hyper_tolerance = strategy isa MarginalizePhases ? 0.1 : 5.0,
+) = Adhoc(model, gauge, source, strategy, hyper_optimizer, hyper_tolerance)
 
 solver_gauge(s::Union{Bandpass, Adhoc}) = s.gauge
 
@@ -270,4 +278,19 @@ end
 # What `sol.info` holds of the strategy's report over the scans it solved.
 _strategy_info(::AbstractStrategy, results) = (;)
 _strategy_info(::MarginalizePhases, results) = isempty(results) ? (;) :
-    (; resultant = cat((r.resultant for r in results)...; dims = Ti), power = [r.power for r in results])
+    (; resultant = cat((r.resultant for r in results)...; dims = Ti), power = _cat_scans([r.power for r in results]))
+
+# Per-scan arrays over `(AntennaPair, FeedPair, Ti)` as one over every pair either
+# axis holds in any scan, `NaN` where a scan has none.
+function _cat_scans(arrays)
+    union_of(D) = DimensionalData.Categorical(sort(unique(Iterators.flatten(lookup(A, D) for A in arrays))); order = DimensionalData.Unordered())
+    out = fill(NaN, AntennaPair(union_of(AntennaPair)), FeedPair(union_of(FeedPair)), Ti(reduce(vcat, collect.(lookup.(arrays, Ti)))))
+    k = 0
+    for A in arrays, (j, t) in pairs(lookup(A, Ti))
+        k += 1
+        for (i, f) in pairs(lookup(A, FeedPair)), (b, p) in pairs(lookup(A, AntennaPair))
+            out[AntennaPair(At(p)), FeedPair(At(f)), Ti(k)] = A[AntennaPair(b), FeedPair(i), Ti(j)]
+        end
+    end
+    return out
+end

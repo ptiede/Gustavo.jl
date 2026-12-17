@@ -1666,7 +1666,7 @@ end
         nfeed = 2, times = collect(0.0:(nap - 1)), scan_of_time = ones(Int, nap),
         channel_freqs = [230.0e9], scan_names = ["No0001"], spw_names = ["A"], antennas = names,
     )
-    comp = GainComponent(ConstantTerm(); Ti = CAL.PerIntegration(), Feed = SharedFeeds(), prior = FP.default_adhoc_phase_prior())
+    comp = GainComponent(ConstantTerm(); Ti = CAL.PerIntegration(), Feed = SharedFeeds(), prior = FP.default_adhoc_phase_prior(FP.MAPSource()))
     l = CAL.plan_parameters(CAL.GainModel(; phase = (; adhoc = comp)), names, geom)
     θ = zeros(l.nθ)
     pb = CAL.antenna_blocks(l, θ, :phase, :adhoc)

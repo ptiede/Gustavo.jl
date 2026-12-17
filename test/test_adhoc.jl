@@ -92,7 +92,7 @@ end
         r, w, names = adhoc_sums(screen; σ = 0.05, rng)
         rigid = GainComponent(ConstantTerm(); Ti = PerIntegration(), Feed = SharedFeeds(), prior = OUPrior(; scale = 7.5e3, σ = 5.0e-7))
         model = CALa.with_antenna(FRa.default_adhoc_model(; phase = OUPrior(; scale = 10.0, σ = 0.3)), "S1"; phase = (; adhoc = rigid))
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model)
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model, strategy = MAPSource())
         @test maximum(abs, sum(parent(sol.phase)[:, 1, :]; dims = 1)) < 1.0e-8
         @test maximum(abs, adhoc_error(sol, screen)) < 0.05
     end
@@ -129,9 +129,9 @@ end
         nant, nap = 5, 80
         screen = walk_screen(rng, nant, nap; step = 0.02)
         r, w, names = adhoc_sums(screen; σ = 0.7, rng)
-        smooth = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
+        smooth = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), strategy = MAPSource())
         perap = FRa.solve_adhoc(
-            r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(10.0)),
+            r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(10.0)), strategy = MAPSource(),
         )
         @test std(adhoc_error(smooth, screen)) < 0.6 * std(adhoc_error(perap, screen))
     end
@@ -156,13 +156,16 @@ end
         nant, nap = 4, 40
         screen = walk_screen(rng, nant, nap)
         r, w, names = adhoc_sums(screen; σ = 0.1, rng, drop = (a, t) -> a == 4)
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), strategy = MAPSource())
         @test all(p -> p isa OUPrior && p.scale isa Real && p.σ isa Real, parent(sol.phase_prior)[1:3, :])
         @test all(isnothing, parent(sol.phase_prior)[4, :])
-        walk = RandomWalkPrior(; σ = LogNormal(log(0.1), 1.0), init = Normal(0.0, 1.0))
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = walk))
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
         @test all(p -> p isa RandomWalkPrior && p.σ isa Real, parent(sol.phase_prior)[1:3, :])
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(1.0)))
+        @test all(isnothing, parent(sol.phase_prior)[4, :])
+        walk = RandomWalkPrior(; σ = LogNormal(log(0.1), 1.0), init = Normal(0.0, 1.0))
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = walk), strategy = MAPSource())
+        @test all(p -> p isa RandomWalkPrior && p.σ isa Real, parent(sol.phase_prior)[1:3, :])
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(1.0)), strategy = MAPSource())
         @test all(==(IIDPrior(1.0)), parent(sol.phase_prior)[1:3, :])
         @test all(isnothing, parent(sol.phase_prior)[4, :])
     end
@@ -198,9 +201,9 @@ end
         rng = Xoshiro(19)
         screen = walk_screen(rng, 4, 30)
         r, w, names = adhoc_sums(screen; σ = 0.05, rng)
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), strategy = MAPSource())
         bl, fp = reverse(1:size(r, 1)), [3, 1, 4, 2]
-        shuffled = FRa.solve_adhoc(r[bl, fp, :], w[bl, fp, :], names; gauge = ZeroSumPhase())
+        shuffled = FRa.solve_adhoc(r[bl, fp, :], w[bl, fp, :], names; gauge = ZeroSumPhase(), strategy = MAPSource())
         @test maximum(abs, parent(sol.phase) .- parent(shuffled.phase)) < 1.0e-8
     end
 
@@ -301,7 +304,7 @@ power_table(r, P) = Dict(
     # Cross-hands without signal, as for an unpolarized source with no leakage.
     r, w, names = adhoc_sums(screen; η, σ = 0.5, rng, feed_amp = [1.0, 0.0, 0.0, 1.0])
     model = FRa.default_adhoc_model(; phase = OUPrior(; scale = 10.0, σ = 0.3), logamp = OUPrior(; scale = 60.0, σ = 0.05))
-    kw = (; gauge = ZeroSumPhase(), model, tolerance = 1.0e-5)
+    kw = (; gauge = ZeroSumPhase(), model, tolerance = 1.0e-5, strategy = MAPSource())
 
     # A zero prior variance takes a source term as zero, so its data drop out:
     # the cross-hands at zero variance give the fit without them.
@@ -333,8 +336,8 @@ power_table(r, P) = Dict(
     @test parent(prior_fit.phase) ≈ parent(reweighted.phase) atol = 1.0e-8
     @test parent(prior_fit.logamp) ≈ parent(reweighted.logamp) atol = 1.0e-8
     # Its source term at its maximum a posteriori gives the same gains.
-    at_map = FRa.solve_adhoc(r, w, names; source, strategy = MAPSource(), field = "SRC", kw...)
-    marginal = FRa.solve_adhoc(r, w, names; source, strategy = MarginalizeSource(), field = "SRC", kw...)
+    at_map = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    marginal = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw..., strategy = MarginalizeSource())
     @test parent(at_map.phase) == parent(marginal.phase)
 
     # At high signal-to-noise the prior barely matters: the fit is the profiled one's.
@@ -414,7 +417,7 @@ end
     # The joint solve of this scan up to its hyperparameter fit, as `_solve_adhoc!` sets it up.
     times = collect(Float64, lookup(rbar, Ti))
     geom = FRa.DataGeometry(; times, channel_freqs = [0.0], antennas = names, nfeed = 2)
-    model = FRa.default_adhoc_model()
+    model = FRa.default_adhoc_model(; strategy = MAPSource())
     layout = FRa.plan_parameters(model, geom.antennas, geom)
     blocks = map(p -> FRa.antenna_blocks(layout, zeros(layout.nθ), p.path...), FRa._adhoc_plans(model, layout))
     r, w = map((rbar, wbar)) do x
@@ -466,13 +469,14 @@ end
 end
 
 @testset "Adhoc models" begin
-    comp = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = FRa.default_adhoc_phase_prior())
-    vet(model) = Gustavo.solver_model(Adhoc(; model), nothing)
-    @test vet(FRa.default_adhoc_model()) isa CALa.GainModel
+    comp = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = FRa.default_adhoc_phase_prior(MAPSource()))
+    vet(model) = Gustavo.solver_model(Adhoc(; model, strategy = MAPSource()), nothing)
+    @test Gustavo.solver_model(Adhoc(), nothing) isa CALa.GainModel
+    @test vet(FRa.default_adhoc_model(; strategy = MAPSource())) isa CALa.GainModel
     @test vet(FRa.default_adhoc_model(; phase = IIDPrior(1.0))) isa CALa.GainModel
     @test_throws "exactly one per-integration phase component" vet(CALa.GainModel(; phase = (; a = comp, b = comp)))
     @test vet(CALa.GainModel(; phase = (; adhoc = comp), logamp = (; adhoc = comp))) isa CALa.GainModel
-    @test vet(FRa.default_adhoc_model(; logamp = nothing)) isa CALa.GainModel
+    @test vet(FRa.default_adhoc_model(; strategy = MAPSource(), logamp = nothing)) isa CALa.GainModel
     @test_throws "at most one per-integration logamp component" vet(CALa.GainModel(; phase = (; adhoc = comp), logamp = (; a = comp, b = comp)))
     unsmoothed = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = nothing)
     @test_throws "Adhoc cannot fit the component" vet(CALa.GainModel(; phase = (; adhoc = unsmoothed)))

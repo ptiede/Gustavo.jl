@@ -204,8 +204,8 @@ contribution, and is floored at ``10^{-8}``.
 The hyperpriors must be proper. With a flat hyperprior, the likelihood alone
 drives ``\sigma \to 0`` on a track whose structure is below the noise, so a weak
 track would be fit as a constant regardless of what it is. A proper
-hyperprior on ``\sigma`` keeps it at a plausible value. The adhoc default,
-[`default_adhoc_phase_prior`](@ref), puts LogNormal hyperpriors on ``\tau`` (median
+hyperprior on ``\sigma`` keeps it at a plausible value. The adhoc default under
+`MAPSource()`, [`default_adhoc_phase_prior`](@ref), puts LogNormal hyperpriors on ``\tau`` (median
 10 s) and ``\sigma`` (median 0.3 rad), each with log-standard deviation 1.
 
 ## The random-walk prior

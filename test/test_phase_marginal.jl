@@ -265,15 +265,28 @@ end
     @test minimum(amplitude_kept(sol, screen)[within]) > 0.97
 end
 
+@testset "Adhoc defaults follow the strategy" begin
+    default = Adhoc()
+    @test default.strategy isa MarginalizePhases
+    @test default.source == ConstantSource(ScanPower())
+    @test default.model == FRa.default_adhoc_model(; strategy = MarginalizePhases())
+    @test default.model.phase.adhoc.prior isa RandomWalkPrior
+    @test default.hyper_tolerance == 0.1
+    profiled = Adhoc(; strategy = MAPSource())
+    @test profiled.source == ConstantSource()
+    @test profiled.model.phase.adhoc.prior isa OUPrior
+    @test profiled.hyper_tolerance == 5.0
+end
+
 @testset "MarginalizePhases: refusals" begin
     source, strategy = ConstantSource(ScanPower()), MarginalizePhases()
     model = phase_only()
     @test Adhoc(; model, source, strategy) isa Adhoc
-    @test_throws "needs a prior on the source terms" Adhoc(; model, strategy)
+    @test_throws "needs a prior on the source terms" Adhoc(; model, source = ConstantSource(), strategy)
     @test_throws "needs strategy = MarginalizePhases()" Adhoc(; source, strategy = MarginalizeSource())
-    @test_throws "needs strategy = MarginalizePhases()" Adhoc(; source)
+    @test_throws "needs strategy = MarginalizePhases()" Adhoc(; source, strategy = MAPSource())
     @test_throws "`init` along Ti on the logamp" Adhoc(; model = FRa.default_adhoc_model(; phase = WALK, logamp = WALK), source, strategy)
-    for phase in (FRa.default_adhoc_phase_prior(), RandomWalkPrior(; σ = 0.1, init = Normal()), RandomWalkPrior(; order = 2, σ = 0.1), IIDPrior(1.0))
+    for phase in (FRa.default_adhoc_phase_prior(MAPSource()), RandomWalkPrior(; σ = 0.1, init = Normal()), RandomWalkPrior(; order = 2, σ = 0.1), IIDPrior(1.0))
         @test_throws "needs a first-order RandomWalkPrior without an `init`" Adhoc(; model = phase_only(; phase), source, strategy)
     end
     bandpass = GainModel(; phase = (; bandpass = GainComponent(ConstantTerm(); Frequency = ChannelBlocks(1), Ti = PerScan(), prior = IIDPrior(10.0))))
@@ -295,12 +308,11 @@ end
     @test size(sol.info.resultant) == (5, 2, 80)
     @test all(x -> 0.9 < x <= 1, sol.info.resultant)
     @test all(p -> p isa RandomWalkPrior, sol.info.priors.phase)
-    @test length(sol.info.power) == 2
-    @test size(first(sol.info.power)) == (10, 4, 1)
+    @test size(sol.info.power) == (10, 4, 2)
     both = fit(Adhoc(; model = with_amplitudes(; feed = PerFeed()), source = ConstantSource(ScanPower()), strategy = MarginalizePhases(), gauge = PinAntenna(1)), flat)
     @test all(p -> p isa OUPrior, both.info.priors.logamp)
     # RR, LL and RL of the circular stations, and four products of A2.
-    @test all(P -> length(unique(P)) == 7, sol.info.power)
+    @test all(k -> length(unique(view(sol.info.power, :, :, k))) == 7, 1:2)
     # The corrected visibilities are steady over each scan.
     corrected = _precal(sol, flat)
     for ms in values(corrected)

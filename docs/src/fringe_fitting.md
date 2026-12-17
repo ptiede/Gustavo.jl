@@ -729,10 +729,13 @@ log-amplitude per station and accumulation period (AP) that a per-scan delay,
 rate and bandpass cannot follow: atmospheric turbulence, and amplitude changes
 within a scan such as pointing, opacity or phased-array efficiency. It works on
 residual visibilities, with the fringe solution already divided out. Each scan
-is one [`solve_joint_gains!`](@ref Gustavo.Fring.solve_joint_gains!) over one
-phase and one log-amplitude per (station, feed node, AP), from the scan's
-visibilities averaged over frequency into weighted sums per (station pair, feed
-pair, AP).
+is fit on its own, for one phase and one log-amplitude per (station, feed node,
+AP), from the scan's visibilities averaged over frequency into weighted sums per
+(station pair, feed pair, AP). By default the fit averages over the phases
+([Averaging over the phases](#Averaging-over-the-phases)); with
+`strategy = MAPSource()` each scan is one
+[`solve_joint_gains!`](@ref Gustavo.Fring.solve_joint_gains!) for the most
+probable phases, as the model and priors below describe.
 
 ### Model
 
@@ -759,7 +762,7 @@ half its logarithm on each ``\eta``, as the bandpass puts a source spectrum on
 the stations' passbands.
 
 Each station's priors act on its own phase and log-amplitude along time, so
-the stations are independent. The defaults are `OUPrior`s with LogNormal
+the stations are independent. With `MAPSource()` the defaults are `OUPrior`s with LogNormal
 hyperpriors: [`default_adhoc_phase_prior`](@ref Gustavo.Fring.default_adhoc_phase_prior)
 (timescale median 10 s, ``\sigma`` median 0.3 rad) and
 [`default_adhoc_logamp_prior`](@ref Gustavo.Fring.default_adhoc_logamp_prior)
@@ -796,18 +799,19 @@ flag_low_signal!(g, info; below = 0.01)   # signal under a tenth of its best
 
 On a weak scan the most probable phase track is one of very many local maxima,
 and it partly follows the noise. [`MarginalizePhases`](@ref) averages over the
-phase tracks instead. The phase is a random walk that starts uniform on the
-circle, the log-amplitude takes any prior of the joint solve, and one source
-power ``P`` is fit per scan and pair of receptor types:
+phase tracks instead; this is what [`Adhoc`](@ref Gustavo.Adhoc) does by
+default. The phase is a random walk that starts uniform on the circle, with
+``\sigma`` of median 0.17 rad per √s
+([`default_adhoc_phase_prior`](@ref Gustavo.Fring.default_adhoc_phase_prior)),
+the log-amplitude takes any prior of the joint solve, and one source power
+``P`` is fit per scan and pair of receptor types
+(`ConstantSource(ScanPower())`). ``P`` is fit to the data's scatter, so the
+weights must be inverse variances:
 
 ```julia
-scale_weights!(ms, weight_scales(ms))     # for each Measurement Set `ms` of `g`
-phase = RandomWalkPrior(; σ = LogNormal(log(0.17), 1.0))     # rad per √s
-fit(Adhoc(;
-    model = default_adhoc_model(; phase),     # logamp = nothing for phases alone
-    source = ConstantSource(ScanPower()),
-    strategy = MarginalizePhases(),
-), g)
+foreach(ms -> scale_weights!(ms, weight_scales(ms)), values(g))
+fit(Adhoc(; gauge), g)
+fit(Adhoc(; gauge, model = default_adhoc_model(; logamp = nothing)), g)     # phases alone
 ```
 
 The strategies differ in what they average over:
