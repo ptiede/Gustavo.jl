@@ -58,6 +58,7 @@ include("test_prior_fits.jl")
 
 # Globally-closing adhoc phasing (Phase 5 of the fringe-fitter refactor).
 include("test_adhoc.jl")
+include("test_phase_marginal.jl")
 
 # End-to-end CalibrationSolution + fit pipeline (Phase 6).
 include("test_pipeline.jl")

@@ -2,19 +2,21 @@
 
 """
     solve_joint_bandpass!(scans, geom::DataGeometry, components; gauge, flat_span = 0.01,
-                          eltype = nothing, kw...) -> (; phase, amp)
+                          eltype = nothing, source = ConstantSource(), strategy = MAPSource(), kw...) -> (; phase, amp)
 
 Solve the bandpass components `components` (`(; phase, logamp)`, each a vector
 of components, each the station blocks [`antenna_blocks`](@ref) returns) on the
 scans `scans`, the per-scan `(rl, wl)` accumulator pairs from
-`accumulate_bandpass` with each scan's first sample `ti`, and write their
+`accumulate_bandpass` with each scan's first sample `ti` and its `source`, and write their
 parameters into the blocks' `θ`.
 
 The scans are reduced onto the common refinement of every component's
 frequency segments, each entry covering its scan's first sample and its
 cell's first channel, and solved by [`solve_joint_gains!`](@ref), to which `kw`
-pass: a per-scan, per-station-pair, per-feed-pair source term is profiled out,
-so the solve suits a resolved or polarized calibrator, and the gauge fixes the
+pass: a per-scan, per-station-pair, per-feed-pair source term, as `source`
+models it ([`AbstractSourceModel`](@ref)), is removed by `strategy`
+([`AbstractStrategy`](@ref)), so the solve suits a resolved or polarized
+calibrator, and the gauge fixes the
 phase each connected group of station gains leaves free. Solved phases are
 comparable only within such a group: where the graph splits (disjoint
 sub-arrays, or every station segmented at the same epoch) each piece carries
@@ -29,12 +31,16 @@ reach: no data, flat where they span less than `flat_span`, or solved. The data 
 the accumulators' types, or in the real type `eltype`; the steps are solved in
 `Float64`.
 """
-function solve_joint_bandpass!(scans, geom::DataGeometry, components; flat_span::Real = 0.01, eltype = nothing, kw...)
+function solve_joint_bandpass!(
+        scans, geom::DataGeometry, components; flat_span::Real = 0.01, eltype = nothing,
+        source::AbstractSourceModel = ConstantSource(), strategy::AbstractStrategy = MAPSource(), kw...,
+    )
     isempty(scans) && return (; phase = [], amp = [], status = (; phase = Dict(), logamp = Dict()))
     cells = _frequency_cells(components, length(geom.channel_freqs))
     r, w = _reduce_all_scans(scans, cells; eltype)
     cover = [(sc.ti, first(chans)) for sc in scans, chans in cells]
-    fits = solve_joint_gains!(components, (; r, w), geom; cover, kw...)
+    data = _source_weighted(source, strategy, (sc.source for sc in scans), r, w)
+    fits = solve_joint_gains!(components, data, geom; cover, kw...)
     (; sg) = fits.gains
     status = (;
         phase = _window_status(components.phase, sg.params.phase, sg.J.phase, fits.gains.phase, geom, flat_span),

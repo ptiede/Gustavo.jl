@@ -729,10 +729,13 @@ log-amplitude per station and accumulation period (AP) that a per-scan delay,
 rate and bandpass cannot follow: atmospheric turbulence, and amplitude changes
 within a scan such as pointing, opacity or phased-array efficiency. It works on
 residual visibilities, with the fringe solution already divided out. Each scan
-is one [`solve_joint_gains!`](@ref Gustavo.Fring.solve_joint_gains!) over one
-phase and one log-amplitude per (station, feed node, AP), from the scan's
-visibilities averaged over frequency into weighted sums per (station pair, feed
-pair, AP).
+is fit on its own, for one phase and one log-amplitude per (station, feed node,
+AP), from the scan's visibilities averaged over frequency into weighted sums per
+(station pair, feed pair, AP). By default the fit averages over the phases
+([Averaging over the phases](#Averaging-over-the-phases)); with
+`strategy = MAPSource()` each scan is one
+[`solve_joint_gains!`](@ref Gustavo.Fring.solve_joint_gains!) for the most
+probable phases, as the model and priors below describe.
 
 ### Model
 
@@ -748,7 +751,11 @@ station), ``n(f) = f`` under `PerFeed`. For baseline ``(a,b)`` and feed pair
 ```
 
 with one source coherence ``S^p_{ab}``, constant over the scan, per baseline
-and feed pair. ``S`` is profiled out of the likelihood, so everything constant
+and feed pair. With `MAPSource()`, ``S`` is profiled out of the likelihood (with a source power,
+each product's data count by its expected signal-to-noise ratio; see
+[The bandpass posterior](@ref bandpass-posterior)); by default it is integrated
+out under a Gaussian prior ([Averaging over the phases](#Averaging-over-the-phases)).
+Either way everything constant
 that a product adds to the station difference lands in it rather than in the
 station gains: source structure and closure phase, the source's polarization
 (EVPA), leakage, constant offsets between feeds, and the source's flux. A
@@ -757,7 +764,7 @@ half its logarithm on each ``\eta``, as the bandpass puts a source spectrum on
 the stations' passbands.
 
 Each station's priors act on its own phase and log-amplitude along time, so
-the stations are independent. The defaults are `OUPrior`s with LogNormal
+the stations are independent. With `MAPSource()` the defaults are `OUPrior`s with LogNormal
 hyperpriors: [`default_adhoc_phase_prior`](@ref Gustavo.Fring.default_adhoc_phase_prior)
 (timescale median 10 s, ``\sigma`` median 0.3 rad) and
 [`default_adhoc_logamp_prior`](@ref Gustavo.Fring.default_adhoc_logamp_prior)
@@ -789,6 +796,171 @@ calibrate!(fit(Adhoc(), g), g)
 info = signal_information(g)              # (Scan, AntennaName, Feed, Ti), peak 1
 flag_low_signal!(g, info; below = 0.01)   # signal under a tenth of its best
 ```
+
+### Averaging over the phases
+
+On a weak scan the most probable phase track is one of very many local maxima,
+and it partly follows the noise. [`MarginalizePhases`](@ref) averages over the
+phase tracks instead; this is what [`Adhoc`](@ref Gustavo.Adhoc) does by
+default. The phase is a random walk that starts uniform on the circle, with
+``\sigma`` of median 0.17 rad per √s
+([`default_adhoc_phase_prior`](@ref Gustavo.Fring.default_adhoc_phase_prior)),
+the log-amplitude takes any prior of the joint solve, and one source power
+``P`` is fit per scan and pair of receptor types
+(`ConstantSource(ScanPower())`). ``P`` is fit to the data's scatter, so the
+weights must be inverse variances:
+
+```julia
+foreach(ms -> scale_weights!(ms, weight_scales(ms)), values(g))
+fit(Adhoc(; gauge), g)
+fit(Adhoc(; gauge, model = default_adhoc_model(; logamp = nothing)), g)     # phases alone
+```
+
+The strategies differ in what they average over:
+
+| Strategy | Source terms | Phases | Log-amplitudes |
+|:---|:---|:---|:---|
+| [`MAPSource`](@ref) | most probable | most probable | most probable |
+| [`MarginalizeSource`](@ref) | averaged over | most probable | most probable |
+| [`MarginalizePhases`](@ref) | averaged over | averaged over | most probable |
+
+#### The model
+
+Number the products with data by ``J``, each a station pair ``(a, b)`` and a
+feed pair, and let ``r_J(t) = \sum w V`` and ``w_J(t) = \sum w`` be its sums in
+AP ``t``, with ``w`` the inverse variance of each visibility component. With the
+log-amplitudes at zero, the log-likelihood of a scan is
+
+```math
+\log p(r \mid \phi, S) = \sum_{J,t} \left[ \mathrm{Re}\!\left( \bar r_J(t)\,
+  e^{i(\phi_a(t) - \phi_b(t))}\, S_J \right) - \tfrac12\, w_J(t)\, |S_J|^2 \right]
+  + \text{const},
+```
+
+where ``\phi_a`` is the phase track of ``a``'s feed in ``J`` (one per station
+under `SharedFeeds`). The priors are
+
+```math
+\phi_a(t_1) \sim \mathrm{Uniform}(0, 2\pi), \qquad
+\phi_a(t_{k+1}) \mid \phi_a(t_k) \sim \mathcal{WN}\!\left(\phi_a(t_k),\, \sigma_a^2\, \Delta t_k\right), \qquad
+S_J \sim \mathcal{CN}\!\left(0, P_{g(J)}\right),
+```
+
+where ``\mathcal{WN}`` is a normal wrapped onto the circle, the real and
+imaginary parts of ``S_J`` each have variance ``P``, and ``g(J)`` is ``J``'s
+unordered pair of receptor types (for circular feeds: RR, LL, and RL together
+with LR). The random-walk rates ``\sigma_a`` (rad/√s, LogNormal hyperprior by
+default) and the powers ``P_g`` are fit with the rest.
+
+#### The variational approximation
+
+The posterior over the tracks and the source terms has no closed form, and on a
+weak scan it has very many modes. It is approximated by a product of one factor
+per track and one per source term,
+
+```math
+q(\phi, S) = \prod_a q_a(\phi_a) \prod_J q_J(S_J),
+```
+
+which, with the hyperparameters, maximizes the evidence lower bound
+
+```math
+\mathcal L(q, \sigma, P) = \mathrm E_q\!\left[ \log p(r \mid \phi, S)
+  + \log p(\phi \mid \sigma) + \log p(S \mid P) - \log q(\phi, S) \right] + \log p(\sigma)
+  \le \log p(r \mid \sigma, P) + \log p(\sigma) .
+```
+
+``\mathcal L`` is raised one piece at a time. With the other factors held, the
+best factor for ``x`` is
+``\log q_x = \mathrm E_{q_{-x}}[\log p(r, \phi, S \mid \sigma, P)] + \text{const}``,
+which gives the following updates.
+
+**Source terms.** ``q_J`` is complex Gaussian with mean
+
+```math
+\mathrm E[S_J] = \frac{N_J}{W_J + 1/P_{g(J)}}, \qquad
+N_J = \sum_t r_J(t)\, \overline{\mathrm E[e^{i\phi_a(t)}]}\, \mathrm E[e^{i\phi_b(t)}], \qquad
+W_J = \sum_t w_J(t) .
+```
+
+``N_J`` is the product's coherent sum after the expected phase correction. Where
+the phases are uncertain, the factors ``\mathrm E[e^{i\phi}]`` are short and ``N_J``
+shrinks.
+
+**Phase tracks.** ``q_a`` is the posterior of one track whose data at each AP
+are a single complex number:
+
+```math
+\log q_a(\phi_a) = \sum_t \mathrm{Re}\!\left( \bar y_a(t)\, e^{i\phi_a(t)} \right)
+  + \log p(\phi_a \mid \sigma_a) + \text{const}, \qquad
+y_a(t) = \sum_{J \ni a} r_J(t)\, \overline{\mathrm E[S_J]}\, \mathrm E[e^{i\phi_b(t)}],
+```
+
+with ``r_J`` and ``\mathrm E[S_J]`` conjugated where ``a`` is the second station
+of ``J``, and ``b`` the other station. Each data term is a von Mises density in
+``\phi_a(t)`` with concentration ``|y_a(t)|``. A forward and a backward pass along
+time carry messages ``\propto \exp(\mathrm{Re}(\bar\eta\, e^{i\phi}))``. A data
+step adds ``y_a(t)`` to ``\eta`` exactly. A random-walk step multiplies the mean
+resultant length ``A(|\eta|) = I_1(|\eta|)/I_0(|\eta|)`` by
+``e^{-\sigma_a^2 \Delta t/2}``, and the result is taken as a von Mises density
+again with that length, the passes' one approximation. Combining the passes at
+``t`` gives ``\eta_t`` and ``\mathrm E[e^{i\phi_a(t)}] = A(|\eta_t|)\, \eta_t/|\eta_t|``.
+
+**Hyperparameters.** With the factors at their best, ``\mathcal L`` depends on
+the power of group ``g`` through
+
+```math
+\sum_{J \in g} \left[ \frac{|N_J|^2}{2(W_J + 1/P_g)} - \log(1 + W_J P_g) \right],
+```
+
+the log evidence of those source terms given the phase factors, and on a track's
+rate through ``\log Z_a(\sigma_a) + \log p(\sigma_a)``, where
+
+```math
+Z_a(\sigma_a) = \int \exp\!\Big( \sum_t \mathrm{Re}\big( \bar y_a(t)\, e^{i\phi_a(t)} \big) \Big)\,
+  p(\phi_a \mid \sigma_a)\, d\phi_a
+```
+
+is the normalizer that the forward pass computes. Each ``P_g`` is set to the
+maximum of its sum, and each ``\sigma_a`` takes one step toward the maximum of
+its term per update, a step that never lowers it.
+
+**The sweep.** The fit starts from zero phases (``\mathrm E[e^{i\phi}] = 1``). Each
+sweep visits the tracks in turn: it forms ``y_a``, steps ``\sigma_a`` (from the
+fourth sweep on), runs the two passes, and updates the source terms and powers.
+The fit stops when no baseline's
+``\mathrm E[e^{i\phi_a}]\, \overline{\mathrm E[e^{i\phi_b}]}`` moves by more than
+`tolerance` in a sweep. Each update raises ``\mathcal L``, up to the von Mises
+approximation.
+
+#### Log-amplitudes and the solution
+
+The log-amplitudes are set to their most probable values given those averages:
+the joint solve fits them to the sums
+``c^p_{ab}\, r^p_{ab}\,\overline{\mathrm{E}[e^{i\phi_a}]}\,\mathrm{E}[e^{i\phi_b}]`` with
+weights ``c^p_{ab} w``, ``c = WP/(1+WP)`` and ``W = \sum w``, with ``S`` profiled out.
+That fit starts from constant amplitudes with the priors' hyperparameters at the
+medians of their hyperpriors, and alternates with the phases' until both are
+steady; in the phase updates the fitted amplitudes multiply ``r_J``, scaled to a
+weighted RMS of 1 over each product. On weak data the amplitudes stay near constant, so a station that loses
+the source for part of a scan may go unnoticed there.
+
+The reported phase is the direction of ``\mathrm{E}[e^{i\phi_a}]``, and its length,
+from 0 where the data leave the phase unknown to 1 where it is certain, is in
+`sol.info.resultant`. The phase is applied whatever that length is. The length can
+be too close to 1, since each track's factor takes the other tracks as
+independent: a station without signal can follow the noise and still report a
+high value. A fitted ``P`` near zero means that the solve found no
+signal in those products (`sol.info.power`). A track's ``\sigma`` is a smoothing
+parameter: the data see only differences between stations.
+
+The approximate posterior can have several local solutions on a weak scan. The
+tracks are updated one station at a time, so the order of the stations can
+decide which one the fit reaches, and a poor one can lower the coherence below
+that of the uncorrected data. On weak scans, compare each baseline's
+scan-averaged amplitude before and after the correction. The fit raises the
+amplitudes of the data it used by following some of their noise, so products
+left out of the fit give the cleaner comparison.
 
 ### The gauge
 

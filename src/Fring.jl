@@ -44,6 +44,7 @@ using DifferentiationInterface: AutoSparse, AutoForwardDiff, prepare_jacobian, j
 using SparseConnectivityTracer: TracerSparsityDetector
 using SparseMatrixColorings: GreedyColoringAlgorithm
 import ForwardDiff
+using Bessels: besseli0x, besseli1x
 
 include("Fring/search.jl")
 include("Fring/stationize.jl")
@@ -53,6 +54,7 @@ include("Fring/branches.jl")
 # any solver stage.
 include("Fring/prior_fits.jl")
 include("Fring/weighted_sums.jl")
+include("Fring/source_terms.jl")
 include("Fring/adhoc.jl")
 # The composable-pipeline engine: the solver capability checks, the
 # search over one streamed scan group, the model/plan routers, and the three
@@ -68,6 +70,7 @@ include("Fring/bandpass_priors.jl")
 include("Fring/bandpass_map.jl")
 include("Fring/bandpass_solve.jl")
 include("Fring/joint_gains.jl")
+include("Fring/phase_marginal.jl")
 include("Fring/coherence.jl")
 include("Fring/diagnostics.jl")
 include("Fring/bandpass_diagnostics.jl")
@@ -113,6 +116,7 @@ export FringeSearchMap, FringeDelay, FringeRate, fringe_search_map, fringe_pfa, 
 export Stationization, antenna_closure_residuals
 export LeastSquares, SoftL1, OutlierMixture
 export default_fringe_model, default_adhoc_model, default_adhoc_phase_prior, default_adhoc_logamp_prior
+export AbstractSourceModel, ConstantSource, ScanPower, AbstractStrategy, MAPSource, MarginalizeSource, MarginalizePhases, source_power_statistics, source_power
 export JointSmoother
 export TrackStatus, TrackNoData, TrackSolved, TrackFlat
 export fringe_snr_table, fringe_detections, cat_scans

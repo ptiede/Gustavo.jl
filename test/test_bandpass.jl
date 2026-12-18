@@ -83,6 +83,22 @@ _by_channel(p) = permutedims(dropdims(parent(p); dims = 1), (2, 1, 3, 4))
         @test collect(lookup(_bp_phase(bp_n), AntennaName)) == bp_n.geom.antennas
     end
 
+    @testset "a prior on the source terms" begin
+        data = _precal(fr_n, ps)
+        power = source_power([source_power_statistics(g) for g in values(XRadio.groupby(data, XRadio.ByScan()))])
+        # At this signal-to-noise each term's weight `W P/(1 + W P)` is near
+        # one, even with the power five times too small: the fit is the
+        # profiled one's.
+        for scale in (1, 0.2)
+            scaled = Dict(k => scale .* v for (k, v) in power)
+            bp_m = fit(Bandpass(; model = _bandpass_model(), gauge = PinAntenna(1), source = ConstantSource(scaled)), data)
+            @test maximum(abs, _bp_phase(bp_m) .- _bp_phase(bp_n)) < 1.0e-3
+            @test maximum(abs, _bp_amp(bp_m) .- _bp_amp(bp_n)) < 1.0e-3
+        end
+        other = ConstantSource(Dict("OTHER" => only(values(power))))
+        @test_throws "no entry for source" fit(Bandpass(; model = _bandpass_model(), gauge = PinAntenna(1), source = other), data)
+    end
+
     @testset "path selection" begin
         bpp = bp_n[:phase, :bandpass]
         @test [c.path for c in bpp.components] == [(:phase, :bandpass)]

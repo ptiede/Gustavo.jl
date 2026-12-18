@@ -174,7 +174,7 @@ whole-tree requirements via
 [`validate_model`](@ref Gustavo.Fring.validate_model).
 
 - [`Bandpass`](@ref Gustavo.Bandpass)`(model, smoother = ...)`,
-  [`Adhoc`](@ref Gustavo.Adhoc)`(model = default_adhoc_model(), gauge = ...)`
+  [`Adhoc`](@ref Gustavo.Adhoc)`(model = default_adhoc_model(; strategy), gauge = ...)`
   and [`FringeClosure`](@ref Gustavo.FringeClosure)`(model = default_fringe_model(), closure = ...)`
   take a `GainModel`; the fringe closure's model has phase components only
   ([`default_fringe_model`](@ref Gustavo.Fring.default_fringe_model)).
@@ -240,8 +240,9 @@ changes from scan to scan; `JointSmoother` fits them with the bandpass (see
 (common to every feed), so it is solved feed-common — which both denoises it
 and contributes exactly zero inter-feed phase in any feed basis. A `PerFeed`
 adhoc lets per-AP solve noise differ between feeds and scatters the inter-feed
-phase on top of the real instrumental offset. Its prior along time is an
-`OUPrior` with weakly informative hyperpriors by default
+phase on top of the real instrumental offset. Its prior along time has weakly
+informative hyperpriors by default: a random walk under the default
+`MarginalizePhases()` strategy and an `OUPrior` under the others
 ([`default_adhoc_phase_prior`](@ref Gustavo.Fring.default_adhoc_phase_prior)); the
 priors and the gauge set each track's constant over a scan, since a
 per-station constant trades against the source coherences. Its log-amplitude
