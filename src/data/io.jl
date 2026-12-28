@@ -18,10 +18,9 @@ its cross-hand products swapped (`RL` with `LR`).
 Each Measurement Set conforms to [`GUSTAVO_VISIBILITY_SCHEMA`](@ref): dense
 `(polarization, frequency, baseline_id, time)` visibility, flag and weight
 arrays in Julia order, `uvw` in meters, the Earth-orientation block of the AN
-table, and each window's sideband and total bandwidth. When the FREQ axis holds
-one channel, the IFs of an FQ row are the channels of one spectral window;
-when it holds several, each IF is a window of its own, numbered
-`(FQ row - 1) * nIF + IF - 1`.
+table, and each window's sideband. When the FREQ axis holds one channel, the IFs
+of an FQ row are the channels of one spectral window; when it holds several,
+each IF is a window of its own, numbered `(FQ row - 1) * nIF + IF - 1`.
 `VISIBILITY.units` is the file's `BUNIT` (`JY` written `Jy`, `UNCALIB` written
 `uncalib`); a file with none
 is written `uncalib`, with a warning. Where the file states `INTTIM`, each record's
@@ -63,8 +62,8 @@ The set must describe one observation UVFITS can hold:
 
 - one source and field; select one first, e.g. with `filter`;
 - one frequency setup: every scan holds the same spectral windows (channel
-  frequencies, widths, sidebands and total bandwidths), and the windows of one
-  scan share their time and baseline axes;
+  frequencies, widths and sidebands), and the windows of one scan share their
+  time and baseline axes;
 - one polarization set, a contiguous run of AIPS Stokes codes
   (`RR, LL, RL, LR` = -1…-4, `XX, YY, XY, YX` = -5…-8);
 - one subarray: an antenna name states one position, mount and receptor set
@@ -78,8 +77,8 @@ windows are written one per IF with their channels along the FREQ axis, which
 requires equal channel counts and channels evenly spaced by the channel width.
 Several one-channel windows have the single-window layout and so read back as
 one window whose channels are the windows; they must then share their channel
-width, sideband and total bandwidth. The FREQ axis' reference value is the
-lowest window's reference frequency, which every window reads back with.
+width and sideband. The FREQ axis' reference value is the lowest window's
+reference frequency, which every window reads back with.
 
 Visibilities are written verbatim, at their own float type (`Float32` as
 `BITPIX = -32`, `Float64` as `-64`), and `uvw` in light-seconds. A flagged

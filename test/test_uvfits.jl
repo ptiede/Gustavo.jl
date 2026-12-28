@@ -228,7 +228,6 @@ end
         ms = ps[1]
         fm = DimensionalData.metadata(lookup(ms[:visibility], XRadio.Frequency))
         @test fm[:sideband] == 1
-        @test XRadio.value(fm[:total_bandwidth]) == 32.0e6
         @test XRadio.value(fm[:channel_width]) == 32.0e6
         @test !haskey(ms, :sub_scan_name)
         eo = DimensionalData.metadata(ms)[:earth_orientation]

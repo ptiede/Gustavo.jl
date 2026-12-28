@@ -45,9 +45,8 @@ const EARTH_ORIENTATION = XRadio.DictSpec(
     GUSTAVO_VISIBILITY_SCHEMA
 
 `XRadio.VISIBILITY_SCHEMA` with the three things Gustavo needs and MSv4 does not
-define: the [`EARTH_ORIENTATION`](@ref) block, the `sideband` and `total_bandwidth`
-of a spectral window (the UVFITS FQ table states both), and a `sub_scan_name`
-coordinate.
+define: the [`EARTH_ORIENTATION`](@ref) block, the `sideband` of a spectral window
+(from the UVFITS FQ table), and a `sub_scan_name` coordinate.
 
 Pass it to `XRadio.check` and `XRadio.write` as `schemas`:
 
@@ -79,23 +78,6 @@ const GUSTAVO_VISIBILITY_SCHEMA = XRadio.extend(
                 XRadio.AttrSpec(
                     :sideband, :int; optional = true,
                     doc = "Sideband of each channel: +1 upper, −1 lower"
-                ),
-                XRadio.AttrSpec(
-                    :total_bandwidth, :dataarray; optional = true,
-                    nested = XRadio.ArraySpec(
-                        "total_bandwidth", (), Float64;
-                        attrs = [
-                            XRadio.AttrSpec(
-                                :type, :str; values = ["quantity"], default = "quantity"
-                            ),
-                            XRadio.AttrSpec(
-                                :units, :str; values = ["Hz"], default = "Hz"
-                            ),
-                        ],
-                    ),
-                    doc = "Nominal total bandwidth of the setup, in hertz. MSv4's \
-                           `EFFECTIVE_CHANNEL_WIDTH` is what survived flagging, which \
-                           is a different quantity."
                 ),
             ],
         ),

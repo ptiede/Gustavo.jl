@@ -88,18 +88,15 @@ function _scans(ps)
 end
 
 # The FQ-table description of `ms`'s window. MSv4 states one `channel_width`
-# per window. Where the store states no `sideband` or `total_bandwidth`
-# (`GUSTAVO_VISIBILITY_SCHEMA`), the sideband is the direction of the channel
-# axis and the total bandwidth the channel count times the width.
+# per window. Where the store states no `sideband` (`GUSTAVO_VISIBILITY_SCHEMA`),
+# it is the direction of the channel axis.
 function _window_signature(ms)
     meta = DimensionalData.metadata(lookup(ms, XRadio.Frequency))
     channel_freqs = collect(lookup(ms, XRadio.Frequency))
     ch_width = XRadio.value(meta[:channel_width])
     sideband = haskey(meta, :sideband) ? Int(meta[:sideband]) : _channel_direction(channel_freqs)
-    total_bandwidth = haskey(meta, :total_bandwidth) ?
-        XRadio.value(meta[:total_bandwidth]) : length(channel_freqs) * abs(ch_width)
     ref_freq = XRadio.value(meta[:reference_frequency])
-    return (; channel_freqs, ch_width, sideband, total_bandwidth, ref_freq)
+    return (; channel_freqs, ch_width, sideband, ref_freq)
 end
 
 function _channel_direction(channels)
@@ -141,14 +138,14 @@ function _windows_of(scans)
         else
             same = length(signature) == length(reference) && all(
                 s.channel_freqs == r.channel_freqs && s.ch_width == r.ch_width &&
-                    s.sideband == r.sideband && s.total_bandwidth == r.total_bandwidth
+                    s.sideband == r.sideband
                     for (s, r) in zip(signature, reference)
             )
             same || throw(
                 ArgumentError(
                     "write_uvfits: the spectral windows of scan $name differ from those " *
-                        "of scan $first_scan in number, channel frequencies, widths, " *
-                        "sidebands or total bandwidths; a UVFITS file states one frequency setup"
+                        "of scan $first_scan in number, channel frequencies, widths " *
+                        "or sidebands; a UVFITS file states one frequency setup"
                 )
             )
         end
@@ -173,7 +170,7 @@ function _frequency_layout(windows)
         return (;
             ref_freq, nfreq = 1, nif = n, place = (_, c) -> (1, upward(1, c)),
             if_freq = rising(1) .- ref_freq, ch_width = fill(only(width), n),
-            total_bandwidth = fill(only(windows).total_bandwidth, n), sideband = fill(1, n),
+            sideband = fill(1, n),
         )
     end
     allequal(nchan) || throw(
@@ -183,11 +180,10 @@ function _frequency_layout(windows)
         )
     )
     if first(nchan) == 1
-        allequal(zip(width, (w.total_bandwidth for w in windows))) || throw(
+        allequal(width) || throw(
             ArgumentError(
                 "write_uvfits: one-channel windows are written as the IFs of one window, " *
-                    "which states one channel width and total bandwidth; " *
-                    "these windows differ in them"
+                    "which states one channel width; these windows differ in it"
             )
         )
     else
@@ -204,8 +200,7 @@ function _frequency_layout(windows)
     return (;
         ref_freq, nfreq = first(nchan), nif = length(windows), place = (w, c) -> (upward(w, c), w),
         if_freq = [first(rising(k)) - ref_freq for k in eachindex(windows)],
-        ch_width = width, total_bandwidth = [w.total_bandwidth for w in windows],
-        sideband = fill(1, length(windows)),
+        ch_width = width, sideband = fill(1, length(windows)),
     )
 end
 
@@ -520,7 +515,8 @@ function Gustavo.write_uvfits(path, ps::XRadio.ProcessingSet; overwrite::Bool = 
             FRQSEL = Int32[1],
             var"IF FREQ" = _fq_column(Float64.(layout.if_freq)),
             var"CH WIDTH" = _fq_column(Float32.(layout.ch_width)),
-            var"TOTAL BANDWIDTH" = _fq_column(Float32.(layout.total_bandwidth)),
+            # AIPS Memo 117: an IF has `TOTAL BANDWIDTH / |CH WIDTH|` channels.
+            var"TOTAL BANDWIDTH" = _fq_column(layout.nfreq .* Float32.(layout.ch_width)),
             SIDEBAND = _fq_column(Int32.(layout.sideband)),
         ), Card[_card("EXTNAME", "AIPS FQ"), _card("NO_IF", Int32(layout.nif))]
     )

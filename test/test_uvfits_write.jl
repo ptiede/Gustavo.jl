@@ -217,25 +217,55 @@ _quiet_write(path, ps) = Test.@test_logs (:warn, r"earth_orientation") (:warn, r
         end
     end
 
-    @testset "FQ sideband and bandwidth, stated or derived" begin
+    @testset "FQ sideband, stated or derived" begin
         freqs = 2.3e11 .+ 2.0e6 .* (0:7)
         for sideband in (1, -1)
             m = XRadio.Testing.measurement_set(; frequencies = sideband > 0 ? freqs : reverse(freqs))
             meta = _attrs(m, XRadio.Frequency)
-            meta[:sideband] = sideband
-            meta[:total_bandwidth] = XRadio.Measure(
-                5.0e7, Dict{Symbol, Any}(:units => "Hz", :type => "quantity")
-            )
-            # A stated bandwidth wider than the channels span, so reading the
-            # stored value and deriving one give different answers.
-            @test _FITS_EXT._window_signature(m).total_bandwidth == 5.0e7
+            # Stated against the channel direction, so reading the stored value
+            # and deriving one give different answers.
+            meta[:sideband] = -sideband
+            @test _FITS_EXT._window_signature(m).sideband == -sideband
             delete!(meta, :sideband)
-            delete!(meta, :total_bandwidth)
-            derived = _FITS_EXT._window_signature(m)
-            @test derived.sideband == sideband
-            @test derived.total_bandwidth == 8 * 2.0e6
+            @test _FITS_EXT._window_signature(m).sideband == sideband
         end
         @test_throws "no direction to derive one from" _FITS_EXT._channel_direction([2.3e11])
+    end
+
+    # AIPS Memo 117: `TOTAL BANDWIDTH / |CH WIDTH|` is an IF's channel count,
+    # the length of the FREQ axis.
+    @testset "FQ widths of averaged and selected channels" begin
+        function fq_widths(ps)
+            hdus = fits(write_uvfits(_tmp(), ps))
+            fq = only(h for h in hdus if get(h.cards, "EXTNAME", "") == "AIPS FQ").data
+            width, total = (vec(_FITS_EXT._fq_matrix(getproperty(fq, Symbol(c)))) for c in ("CH WIDTH", "TOTAL BANDWIDTH"))
+            nfreq = _FITS_EXT.card_value(hdus[1].cards, "NAXIS4")
+            @test total == nfreq .* width
+            return width, total
+        end
+        band(ps) = XRadio.average(ps, XRadio.ByChannel(_ -> :band))
+
+        # Eight one-channel IFs, read as one window.
+        nif = 8
+        path, _ = uvfits_fixture(;
+            if_freqs = 32.0e6 .* (0:(nif - 1)),
+            vis = ones(ComplexF32, 11, 2, nif), weights = ones(Float32, 11, 2, nif),
+        )
+        ps = load_uvfits(path)
+        @test fq_widths(ps) == (fill(32.0e6, nif), fill(32.0e6, nif))
+        @test fq_widths(XRadio.average(ps, XRadio.ChannelBins(4))) == (fill(128.0e6, 2), fill(128.0e6, 2))
+        @test fq_widths(band(ps)) == ([256.0e6], [256.0e6])
+        half = XRadio.ProcessingSet(
+            OrderedDict(k => read(ms)[Frequency = At(XRadio.frequencies(ms)[1:4])] for (k, ms) in pairs(ps)),
+            DimensionalData.metadata(ps),
+        )
+        @test fq_widths(half) == (fill(32.0e6, 4), fill(32.0e6, 4))
+
+        # Two windows of eight 2 MHz channels, one IF each.
+        two = XRadio.Testing.processing_set(; nspw = 2)
+        back = load_uvfits(write_uvfits(_tmp(), two))
+        @test fq_widths(back) == (fill(2.0e6, 2), fill(16.0e6, 2))
+        @test fq_widths(band(back)) == (fill(16.0e6, 2), fill(16.0e6, 2))
     end
 
     @testset "a window falling in frequency is written rising, as upper sideband" begin
