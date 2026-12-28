@@ -20,7 +20,6 @@ using XRadio: XRadio, ProcessingSet, MeasurementSet, Testing
         @test :channel_width in named
         @test :reference_frequency in named
         @test :sideband in named
-        @test :total_bandwidth in named
         @test any(c -> c.name === :sub_scan_name, spec.coords)
         @test any(a -> a.name === :earth_orientation, spec.attrs)
     end
@@ -30,7 +29,6 @@ using XRadio: XRadio, ProcessingSet, MeasurementSet, Testing
         # Gustavo check data it did not write.
         freq = only(filter(c -> c.name === :frequency, spec.coords))
         @test only(filter(a -> a.name === :sideband, freq.attrs)).optional
-        @test only(filter(a -> a.name === :total_bandwidth, freq.attrs)).optional
         @test only(filter(c -> c.name === :sub_scan_name, spec.coords)).optional
         @test only(filter(a -> a.name === :earth_orientation, spec.attrs)).optional
         @test isempty(XRadio.check(Testing.processing_set(); schemas = [spec]))

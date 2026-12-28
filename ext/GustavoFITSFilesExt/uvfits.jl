@@ -241,15 +241,14 @@ end
 """
     _read_frequency_setups(cards, fq, nif) -> (setups, frqsels)
 
-Read every row of the FQ HDU into the channel frequencies, widths, total
-bandwidths and sidebands of one spectral window, together with the rows' AIPS
-FRQSEL values. Errors when a row's IF count is not the data's.
+Read every row of the FQ HDU into the channel frequencies, widths and sidebands
+of one spectral window, together with the rows' AIPS FRQSEL values. Errors when
+a row's IF count is not the data's.
 """
 function _read_frequency_setups(cards, fq, nif)
     ref_freq = Float64(_find_freq_axis(cards))
     if_freqs = _fq_matrix(getproperty(fq, Symbol("IF FREQ")))
     widths = _fq_matrix(getproperty(fq, Symbol("CH WIDTH")))
-    bandwidths = _fq_matrix(getproperty(fq, Symbol("TOTAL BANDWIDTH")))
     sidebands = _fq_matrix(getproperty(fq, :SIDEBAND))
     size(if_freqs, 2) == nif ||
         error("FQ table reports $(size(if_freqs, 2)) IFs but vis has $nif channels")
@@ -261,7 +260,6 @@ function _read_frequency_setups(cards, fq, nif)
             ref_freq,
             channel_freqs = ref_freq .+ if_freqs[r, :],
             ch_width = widths[r, :],
-            total_bandwidth = bandwidths[r, :],
             sideband = Int.(sidebands[r, :]),
         ) for r in 1:nrows
     ]
@@ -464,7 +462,7 @@ function _windows(setup, cube, crpix)
         channels = setup.channel_freqs[i] .+ ((1:nchan) .- crpix) .* setup.ch_width[i]
         window = (;
             setup.ref_freq, channel_freqs = channels, ch_width = setup.ch_width[i:i],
-            total_bandwidth = setup.total_bandwidth[i:i], sideband = setup.sideband[i:i],
+            sideband = setup.sideband[i:i],
         )
         (; setup = window, cells = [(c, i) for c in 1:nchan])
     end
@@ -869,9 +867,8 @@ function _measurement_set(shared, records, scan_name, spw_id, window, tab)
         ),
         # MSv4 states one channel width for the window; the file states one per IF.
         channel_width = _quantity(first(setup.ch_width), "Hz"),
-        # Neither has an MSv4 field; `GUSTAVO_VISIBILITY_SCHEMA` describes them.
+        # No MSv4 field; `GUSTAVO_VISIBILITY_SCHEMA` describes it.
         sideband = first(setup.sideband),
-        total_bandwidth = _quantity(first(setup.total_bandwidth), "Hz"),
     )
     src = shared.source
     field_and_source = XRadio.subdataset(

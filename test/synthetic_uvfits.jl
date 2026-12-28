@@ -20,8 +20,8 @@ Write a UVFITS file holding one record per entry of `times` (Unix seconds),
 # Keywords
 - `inttim`: one integration time per record, or `nothing` to omit the parameter.
 - `stokes = [-1, -2]`: the AIPS Stokes codes of the polarization axis.
-- `ref_freq`, `if_freqs` (offsets from `ref_freq`), `ch_width`,
-  `total_bandwidth`, `sideband`: the FQ row, one value per IF.
+- `ref_freq`, `if_freqs` (offsets from `ref_freq`), `ch_width`, `sideband`: the
+  FQ row, one value per IF.
 - `antennas`, `positions` (`3 × nant`, geocentric meters), `mntsta`, `staxof`,
   `poltya`, `poltyb`, `polaa`, `polab` (degrees), `diameter` (`nothing` omits
   the column): the AN table.
@@ -38,7 +38,7 @@ function write_synthetic_uvfits(
         inttim = nothing,
         stokes = [-1, -2],
         ref_freq = 86.0e9, if_freqs = [0.0, 32.0e6], ch_width = fill(32.0e6, length(if_freqs)),
-        total_bandwidth = ch_width, sideband = fill(1, length(if_freqs)),
+        sideband = fill(1, length(if_freqs)),
         antennas = ["AA", "BB", "CC"],
         positions = [1.0e6 * c * i for c in 1:3, i in eachindex(antennas)],
         mntsta = fill(0, length(antennas)), staxof = zeros(length(antennas)),
@@ -125,7 +125,7 @@ function write_synthetic_uvfits(
             FRQSEL = Int32[1],
             var"IF FREQ" = [Float64.(if_freqs)],
             var"CH WIDTH" = [Float32.(ch_width)],
-            var"TOTAL BANDWIDTH" = [Float32.(total_bandwidth)],
+            var"TOTAL BANDWIDTH" = [Float32.(ch_width)],
             SIDEBAND = [Int32.(sideband)],
         ), Card[Card("EXTNAME", "AIPS FQ"), Card("NO_IF", Int32(nif))]
     )
