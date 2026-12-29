@@ -108,7 +108,7 @@ end
 
     # The adhoc solver reports each track's resolved priors, per observable,
     # one `Ti` per scan.
-    info = fit(Adhoc(; gauge), ps).info
+    info = fit(Adhoc(; gauge, strategy = MAPSource()), ps).info
     @test keys(info.priors) == (:phase, :logamp)
     for pr in values(info.priors)
         @test DimensionalData.name(dims(pr)) == (:AntennaName, :Feed, :Ti)

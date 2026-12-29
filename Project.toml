@@ -5,6 +5,7 @@ authors = ["Paul Tiede <ptiede91@gmail.com> and contributors"]
 
 [deps]
 AstroLib = "c7932e45-9af1-51e7-9da9-f004cd3a462b"
+Bessels = "0e736298-9ec6-45e8-9647-e4fc86a2fe38"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 DensityInterface = "b429d917-457f-4dbc-8f4c-0cc954292b1d"
 DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
@@ -46,6 +47,7 @@ GustavoMakieExt = "Makie"
 
 [compat]
 AstroLib = "0.4"
+Bessels = "0.2.8"
 Dates = "1"
 DensityInterface = "0.4, 1.0"
 DifferentiationInterface = "0.7.22"

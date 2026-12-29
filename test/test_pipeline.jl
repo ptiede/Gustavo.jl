@@ -214,7 +214,7 @@ end
     )
     # ...and a state-space prior along time needs a proper start.
     @test_throws "cannot fit the component" Gustavo.solver_model(
-        Adhoc(; model = default_adhoc_model(; phase = RandomWalkPrior(; σ = 0.1)), gauge), nothing,
+        Adhoc(; model = default_adhoc_model(; phase = RandomWalkPrior(; σ = 0.1)), gauge, strategy = MAPSource()), nothing,
     )
     la = GainModel(; phase = pf.phase, logamp = (; a = pf.logamp.adhoc, b = pf.logamp.adhoc))
     @test_throws "at most one per-integration logamp component" Gustavo.solver_model(

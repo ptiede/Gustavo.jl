@@ -3,6 +3,7 @@
 
 using Gustavo
 using Test
+using LinearAlgebra: Diagonal, logdet
 using Random
 using Statistics: mean, std
 using Gustavo.DimensionalData: At, DimArray, Ti, lookup
@@ -15,14 +16,14 @@ all_bl_a(nant) = [(a, b) for a in 1:nant for b in (a + 1):nant]
 const FULL_FEEDS = [(1, 1), (1, 2), (2, 1), (2, 2)]
 
 # Weighted sums `r = Σ w·v` and `w = Σ w` over (AntennaPair, FeedPair, Ti) of
-# `v = amp·flux[t]·exp(η[a, fa, t] + η[b, fb, t] + i(screen[a, fa, t] − screen[b, fb, t] + x[bl, p]))`
+# `v = amp·feed_amp[p]·flux[t]·exp(η[a, fa, t] + η[b, fb, t] + i(screen[a, fa, t] − screen[b, fb, t] + x[bl, p]))`
 # plus complex noise of standard deviation `σ` per component, one visibility per
 # cell with weight `1/σ²`. Station `i` is `"S$i"`; `drop(a, t)` leaves station `a`
 # out of AP `t`.
 function adhoc_sums(
         screen, feeds = FULL_FEEDS; x = nothing, amp = 1.0, σ = 0.01, rng = Xoshiro(1),
         times = 0.0:(size(screen, 3) - 1), drop = (a, t) -> false, T = Float64,
-        η = zeros(size(screen)), flux = ones(size(screen, 3)),
+        η = zeros(size(screen)), flux = ones(size(screen, 3)), feed_amp = ones(length(feeds)),
     )
     nant, _, nap = size(screen)
     bl = all_bl_a(nant)
@@ -31,7 +32,7 @@ function adhoc_sums(
     r, w = zeros(Complex{T}, ax), zeros(T, ax)
     for t in 1:nap, (p, (fa, fb)) in pairs(feeds), (bi, (a, b)) in pairs(bl)
         (drop(a, t) || drop(b, t)) && continue
-        v = amp * flux[t] * exp(η[a, fa, t] + η[b, fb, t]) * cis(screen[a, fa, t] - screen[b, fb, t] + (isnothing(x) ? 0.0 : x[bi, p])) +
+        v = amp * feed_amp[p] * flux[t] * exp(η[a, fa, t] + η[b, fb, t]) * cis(screen[a, fa, t] - screen[b, fb, t] + (isnothing(x) ? 0.0 : x[bi, p])) +
             σ * complex(randn(rng), randn(rng))
         r[bi, p, t], w[bi, p, t] = v / σ^2, 1 / σ^2
     end
@@ -91,7 +92,7 @@ end
         r, w, names = adhoc_sums(screen; σ = 0.05, rng)
         rigid = GainComponent(ConstantTerm(); Ti = PerIntegration(), Feed = SharedFeeds(), prior = OUPrior(; scale = 7.5e3, σ = 5.0e-7))
         model = CALa.with_antenna(FRa.default_adhoc_model(; phase = OUPrior(; scale = 10.0, σ = 0.3)), "S1"; phase = (; adhoc = rigid))
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model)
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model, strategy = MAPSource())
         @test maximum(abs, sum(parent(sol.phase)[:, 1, :]; dims = 1)) < 1.0e-8
         @test maximum(abs, adhoc_error(sol, screen)) < 0.05
     end
@@ -128,9 +129,9 @@ end
         nant, nap = 5, 80
         screen = walk_screen(rng, nant, nap; step = 0.02)
         r, w, names = adhoc_sums(screen; σ = 0.7, rng)
-        smooth = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
+        smooth = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), strategy = MAPSource())
         perap = FRa.solve_adhoc(
-            r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(10.0)),
+            r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(10.0)), strategy = MAPSource(),
         )
         @test std(adhoc_error(smooth, screen)) < 0.6 * std(adhoc_error(perap, screen))
     end
@@ -155,13 +156,16 @@ end
         nant, nap = 4, 40
         screen = walk_screen(rng, nant, nap)
         r, w, names = adhoc_sums(screen; σ = 0.1, rng, drop = (a, t) -> a == 4)
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), strategy = MAPSource())
         @test all(p -> p isa OUPrior && p.scale isa Real && p.σ isa Real, parent(sol.phase_prior)[1:3, :])
         @test all(isnothing, parent(sol.phase_prior)[4, :])
-        walk = RandomWalkPrior(; σ = LogNormal(log(0.1), 1.0), init = Normal(0.0, 1.0))
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = walk))
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
         @test all(p -> p isa RandomWalkPrior && p.σ isa Real, parent(sol.phase_prior)[1:3, :])
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(1.0)))
+        @test all(isnothing, parent(sol.phase_prior)[4, :])
+        walk = RandomWalkPrior(; σ = LogNormal(log(0.1), 1.0), init = Normal(0.0, 1.0))
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = walk), strategy = MAPSource())
+        @test all(p -> p isa RandomWalkPrior && p.σ isa Real, parent(sol.phase_prior)[1:3, :])
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), model = FRa.default_adhoc_model(; phase = IIDPrior(1.0)), strategy = MAPSource())
         @test all(==(IIDPrior(1.0)), parent(sol.phase_prior)[1:3, :])
         @test all(isnothing, parent(sol.phase_prior)[4, :])
     end
@@ -197,9 +201,9 @@ end
         rng = Xoshiro(19)
         screen = walk_screen(rng, 4, 30)
         r, w, names = adhoc_sums(screen; σ = 0.05, rng)
-        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase())
+        sol = FRa.solve_adhoc(r, w, names; gauge = ZeroSumPhase(), strategy = MAPSource())
         bl, fp = reverse(1:size(r, 1)), [3, 1, 4, 2]
-        shuffled = FRa.solve_adhoc(r[bl, fp, :], w[bl, fp, :], names; gauge = ZeroSumPhase())
+        shuffled = FRa.solve_adhoc(r[bl, fp, :], w[bl, fp, :], names; gauge = ZeroSumPhase(), strategy = MAPSource())
         @test maximum(abs, parent(sol.phase) .- parent(shuffled.phase)) < 1.0e-8
     end
 
@@ -282,6 +286,127 @@ end
     @test_logs (:warn, r"no odd loop") match_mode = :any FRa.solve_adhoc(r2, w2, names2; gauge = PinAntenna(1))
 end
 
+# A source power table for `ConstantSource` over the station pairs and feed
+# pairs of the sums `r`, `P(fp)` on every station pair.
+power_table(r, P) = Dict(
+    "SRC" => DimArray(
+        [P(fp) for _ in lookup(r, FRa.AntennaPair), fp in lookup(r, FRa.FeedPair)],
+        (FRa.AntennaPair(collect(lookup(r, FRa.AntennaPair))), FRa.FeedPair(collect(lookup(r, FRa.FeedPair)))),
+    ),
+)
+
+@testset "solve_adhoc: a prior on the source terms" begin
+    rng = Xoshiro(41)
+    nant, nap = 5, 40
+    screen = walk_screen(rng, nant, nap)
+    η = cumsum(0.01 .* randn(rng, nant, 2, nap); dims = 3)
+    η[:, 2, :] .= η[:, 1, :]
+    # Cross-hands without signal, as for an unpolarized source with no leakage.
+    r, w, names = adhoc_sums(screen; η, σ = 0.5, rng, feed_amp = [1.0, 0.0, 0.0, 1.0])
+    model = FRa.default_adhoc_model(; phase = OUPrior(; scale = 10.0, σ = 0.3), logamp = OUPrior(; scale = 60.0, σ = 0.05))
+    kw = (; gauge = ZeroSumPhase(), model, tolerance = 1.0e-5, strategy = MAPSource())
+
+    # A zero prior variance takes a source term as zero, so its data drop out:
+    # the cross-hands at zero variance give the fit without them.
+    P = fp -> fp[1] == fp[2] ? 0.5 : 0.0
+    source = ConstantSource(power_table(r, P))
+    with_zero = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    w_parallel = copy(w)
+    for (p, fp) in pairs(lookup(w, FRa.FeedPair))
+        fp[1] == fp[2] || (parent(w_parallel)[:, p, :] .= 0)
+    end
+    without = FRa.solve_adhoc(r, w_parallel, names; source, field = "SRC", kw...)
+    @test parent(with_zero.phase) ≈ parent(without.phase) atol = 1.0e-6
+    @test parent(with_zero.logamp) ≈ parent(without.logamp) atol = 1.0e-6
+
+    # The prior weights each term's data by `W P/(1 + W P)`, `W` its total weight.
+    P = fp -> fp[1] == fp[2] ? 0.5 : 0.002
+    source = ConstantSource(power_table(r, P))
+    prior_fit = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    rw, ww = copy(r), copy(w)
+    for (b, bl) in pairs(lookup(w, FRa.AntennaPair)), (f, fp) in pairs(lookup(w, FRa.FeedPair))
+        bl[1] == bl[2] && continue
+        at = (FRa.AntennaPair(b), FRa.FeedPair(f))
+        W = sum(view(w, at...))
+        c = W * P(fp) / (1 + W * P(fp))
+        view(rw, at...) .*= c
+        view(ww, at...) .*= c
+    end
+    reweighted = FRa.solve_adhoc(rw, ww, names; kw...)
+    @test parent(prior_fit.phase) ≈ parent(reweighted.phase) atol = 1.0e-8
+    @test parent(prior_fit.logamp) ≈ parent(reweighted.logamp) atol = 1.0e-8
+    # Its source term at its maximum a posteriori gives the same gains.
+    at_map = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    marginal = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw..., strategy = MarginalizeSource())
+    @test parent(at_map.phase) == parent(marginal.phase)
+
+    # At high signal-to-noise the prior barely matters: the fit is the profiled one's.
+    r, w, names = adhoc_sums(screen; η, σ = 0.02, rng)
+    source = ConstantSource(power_table(r, _ -> 0.5))
+    with_prior = FRa.solve_adhoc(r, w, names; source, field = "SRC", kw...)
+    profiled = FRa.solve_adhoc(r, w, names; kw...)
+    @test maximum(abs, adhoc_error(with_prior, screen)) < 0.05
+    @test maximum(abs, parent(with_prior.phase) .- parent(profiled.phase)) < 1.0e-3
+
+    # The table must cover the scan's source, station pairs and feed pairs.
+    @test_throws "no entry for source OTHER" FRa.solve_adhoc(r, w, names; source, field = "OTHER", kw...)
+    partial = Dict("SRC" => power_table(r, _ -> 0.5)["SRC"][FRa.FeedPair(At([(1, 1), (2, 2)]))])
+    @test_throws "no entry for S1–S2, feed pair (1, 2)" FRa.solve_adhoc(r, w, names; source = ConstantSource(partial), field = "SRC", kw...)
+    @test_throws "finite and ≥ 0" ConstantSource(power_table(r, _ -> -1.0))
+end
+
+@testset "a source term integrated out under its prior at the RMS gain amplitude" begin
+    # With the prior `a S ~ CN(0, P)`, `a² = D/W`, the negative log marginal
+    # likelihood of a term, `½(Σ|r|²/w − |N|²/(D + λ)) + log(1 + D/λ)` with
+    # `λ = D/(W P)`, is its profiled `χ²/2` times `W P/(1 + W P)` plus a
+    # constant, at any gains.
+    rng = Xoshiro(43)
+    n = 12
+    w = 0.5 .+ rand(rng, n)
+    r = w .* (complex.(randn(rng, n), randn(rng, n)) .+ 2)
+    P = 0.3
+    W = sum(w)
+    c = W * P / (1 + W * P)
+    function objectives(u)
+        D = sum(w .* abs2.(u))
+        N = sum(conj.(u) .* r)
+        λ = D / (W * P)
+        marginal = (sum(abs2.(r) ./ w) - abs2(N) / (D + λ)) / 2 + log1p(D / λ)
+        profiled = (sum(abs2.(r) ./ w) - abs2(N) / D) / 2
+        return marginal, profiled
+    end
+    u1 = exp.(complex.(0.3 .* randn(rng, n), randn(rng, n)))
+    u2 = exp.(complex.(0.3 .* randn(rng, n) .+ 0.7, randn(rng, n)))
+    (m1, p1), (m2, p2) = objectives(u1), objectives(u2)
+    @test m1 - m2 ≈ c * (p1 - p2) rtol = 1.0e-12
+end
+
+@testset "source_power" begin
+    # Per-scan statistics of a source whose coherence per scan is a complex
+    # Gaussian of variance `P` per real part, measured with variance `v`.
+    rng = Xoshiro(51)
+    pairs_ = [("A", "B"), ("A", "C"), ("B", "C")]
+    feeds = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    P = Dict((1, 1) => 2.0, (2, 2) => 2.0, (1, 2) => 0.02, (2, 1) => 0.0)
+    v = 0.01
+    stats = map(1:400) do _
+        x = [abs2(sqrt(P[fp]) * complex(randn(rng), randn(rng))) + sqrt(v) * randn(rng) for _ in pairs_, fp in feeds]
+        (; source = "SRC", x = DimArray(x, (FRa.AntennaPair(pairs_), FRa.FeedPair(feeds))), v = fill(v, FRa.AntennaPair(pairs_), FRa.FeedPair(feeds)))
+    end
+    table = source_power(stats)["SRC"]
+    # Each within four times its scatter over 400 scans: about 5% of `P` for
+    # the strong feed pairs, set by the spread of `|S|²`, and `√v/2/√400` for
+    # the weak one, set by the measurement noise.
+    for fp in ((1, 1), (2, 2))
+        @test all(p -> isapprox(p, P[fp]; rtol = 0.2), table[FRa.FeedPair(At(fp))])
+    end
+    @test all(p -> isapprox(p, P[(1, 2)]; atol = 0.01), table[FRa.FeedPair(At((1, 2)))])
+    # A feed pair without signal fits within its noise of zero.
+    @test all(<(0.01), table[FRa.FeedPair(At((2, 1)))])
+    silent = [(; s..., x = s.x .* 0 .+ sqrt(v) .* randn(rng, size(s.x))) for s in stats[1:20]]
+    @test all(<(0.05), source_power(silent)["SRC"])
+end
+
 @testset "the hyperparameter fit's gradient is its Laplace evidence's" begin
     rng = Xoshiro(31)
     nant, nap = 4, 30
@@ -292,7 +417,7 @@ end
     # The joint solve of this scan up to its hyperparameter fit, as `_solve_adhoc!` sets it up.
     times = collect(Float64, lookup(rbar, Ti))
     geom = FRa.DataGeometry(; times, channel_freqs = [0.0], antennas = names, nfeed = 2)
-    model = FRa.default_adhoc_model()
+    model = FRa.default_adhoc_model(; strategy = MAPSource())
     layout = FRa.plan_parameters(model, geom.antennas, geom)
     blocks = map(p -> FRa.antenna_blocks(layout, zeros(layout.nθ), p.path...), FRa._adhoc_plans(model, layout))
     r, w = map((rbar, wbar)) do x
@@ -344,13 +469,14 @@ end
 end
 
 @testset "Adhoc models" begin
-    comp = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = FRa.default_adhoc_phase_prior())
-    vet(model) = Gustavo.solver_model(Adhoc(; model), nothing)
-    @test vet(FRa.default_adhoc_model()) isa CALa.GainModel
+    comp = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = FRa.default_adhoc_phase_prior(MAPSource()))
+    vet(model) = Gustavo.solver_model(Adhoc(; model, strategy = MAPSource()), nothing)
+    @test Gustavo.solver_model(Adhoc(), nothing) isa CALa.GainModel
+    @test vet(FRa.default_adhoc_model(; strategy = MAPSource())) isa CALa.GainModel
     @test vet(FRa.default_adhoc_model(; phase = IIDPrior(1.0))) isa CALa.GainModel
     @test_throws "exactly one per-integration phase component" vet(CALa.GainModel(; phase = (; a = comp, b = comp)))
     @test vet(CALa.GainModel(; phase = (; adhoc = comp), logamp = (; adhoc = comp))) isa CALa.GainModel
-    @test vet(FRa.default_adhoc_model(; logamp = nothing)) isa CALa.GainModel
+    @test vet(FRa.default_adhoc_model(; strategy = MAPSource(), logamp = nothing)) isa CALa.GainModel
     @test_throws "at most one per-integration logamp component" vet(CALa.GainModel(; phase = (; adhoc = comp), logamp = (; a = comp, b = comp)))
     unsmoothed = CALa.GainComponent(CALa.ConstantTerm(); Ti = CALa.PerIntegration(), prior = nothing)
     @test_throws "Adhoc cannot fit the component" vet(CALa.GainModel(; phase = (; adhoc = unsmoothed)))

@@ -4,7 +4,8 @@
 # components and implements `solve`, reading the data through `each_group`.
 
 """
-    Bandpass(; model, gauge = ZeroSumPhase(), smoother = JointSmoother())
+    Bandpass(; model, gauge = ZeroSumPhase(), smoother = JointSmoother(), source = ConstantSource(),
+             strategy = MAPSource())
 
 The bandpass stage: the time-global phase / log-amplitude station bandpass,
 solved from the residual of whichever earlier solutions have already been
@@ -14,7 +15,12 @@ is `model`, a [`GainModel`](@ref) whose every component carries a prior — see
 frequency states how a component's values relate within a spectral window. How it is solved
 lives on `smoother`, a [`Fring.JointSmoother`](@ref), which fits the complex visibilities
 against an explicit per-scan source coherence and so does not assume the
-calibrator is unresolved and unpolarized. `gauge`, an
+calibrator is unresolved and unpolarized. That source coherence, one per
+scan, station pair and feed pair, is as `source` models it, an
+[`AbstractSourceModel`](@ref), and removed from the fit by `strategy`, an
+[`AbstractStrategy`](@ref): profiled out by default; with a source power
+([`ConstantSource`](@ref)), each term's data count by its expected
+signal-to-noise ratio. `gauge`, an
 [`AbstractGauge`](@ref), references the bandpass phase: `JointSmoother`
 moves the solved phases onto its constraints after the fit, along the phases
 the data leave free. A phase-only or amplitude-only model holds the other half
@@ -32,29 +38,40 @@ example on calibrator scans held in memory:
     fr = fit(FringeClosure(; gauge), fit(FringeSearch(), calibrator_scans))
     bp = fit(Bandpass(; model, gauge), calibrate(fr, calibrator_scans; flag_bad = false, apply_flags = false))
 """
-Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge} <: AbstractSolver
+Base.@kwdef struct Bandpass{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractStrategy} <: AbstractSolver
     model::M
     smoother::Fring.JointSmoother = Fring.JointSmoother()
     gauge::G = ZeroSumPhase()
-    function Bandpass(model::M, smoother, gauge::G) where {M, G}
+    source::S = ConstantSource()
+    strategy::T = MAPSource()
+    function Bandpass(model::M, smoother, gauge::G, source::S, strategy::T) where {M, G, S, T}
         _check_solver_gauge(gauge, model)
-        return new{M, G}(model, smoother, gauge)
+        strategy isa MarginalizePhases && throw(ArgumentError("Bandpass: MarginalizePhases applies to Adhoc only"))
+        Fring._check_strategy(source, strategy)
+        return new{M, G, S, T}(model, smoother, gauge, source, strategy)
     end
 end
 
 """
-    Adhoc(; model = default_adhoc_model(), gauge = ZeroSumPhase(), hyper_optimizer = LBFGSB(m = 20),
-          hyper_tolerance = 5.0)
+    Adhoc(; strategy = MarginalizePhases(), model = default_adhoc_model(; strategy),
+          gauge = ZeroSumPhase(), source = default_source(strategy), hyper_optimizer, hyper_tolerance)
 
 The per-integration station-gain stage (adhoc): solves each scan's per-AP
 station phases and log-amplitudes on the fringe/bandpass residual. What is fit
 is `model`, a [`GainModel`](@ref) holding the adhoc phase component, an
 optional adhoc logamp component, and their priors — see
-[`Fring.default_adhoc_model`](@ref) for the default (feed-common, OU priors
-along time) form. Each scan is one joint solve ([`Fring.solve_joint_gains!`](@ref))
-of the scan's frequency-averaged visibilities, with the source coherence per
-station pair and feed pair profiled out and the priors' hyperparameters
-resolved per (station, feed node, scan). The data see only the phase
+[`Fring.default_adhoc_model`](@ref) for the default (feed-common, priors along
+time) form. Each scan is fit on its frequency-averaged visibilities, with the
+source coherence per station pair and feed pair as `source` models it, an
+[`AbstractSourceModel`](@ref), and treated by `strategy`, an
+[`AbstractStrategy`](@ref), with the priors' hyperparameters resolved per
+(station, feed node, scan). By default ([`MarginalizePhases`](@ref)) the fit
+averages over the station phases and the source terms, with one source power
+per scan and pair of receptor types fit to the data, which needs the weights to
+be inverse variances ([`weight_scales`](@ref Gustavo.weight_scales)).
+`strategy = MAPSource()` instead takes the most probable phase tracks, each
+scan one joint solve ([`Fring.solve_joint_gains!`](@ref)) with the source terms
+profiled out, under the model and source that strategy takes by default. The data see only the phase
 differences within an AP, so the priors hold each AP's common phase; `gauge`,
 an [`AbstractGauge`](@ref), then sets it, so the applied correction does not
 depend on it: `PinAntenna` holds the reference at 0, and `ZeroSumPhase`
@@ -65,23 +82,39 @@ log-amplitudes.
 The solution's info holds `nscans` and `priors`: per observable (`phase`,
 `logamp`) the prior each (station, feed) was fit under, its hyperparameters
 resolved, over `(AntennaName, Feed, Ti)` with one `Ti` value per scan, its
-first AP epoch (`nothing` where not fit).
+first AP epoch (`nothing` where not fit). With [`MarginalizePhases`](@ref),
+which averages over the station phases instead of taking their most probable
+track, it also holds `resultant`, the mean resultant length `|E[e^{iφ}]|` of
+each phase over `(AntennaName, Feed, Ti)`, from 0 where the data leave it
+unknown to 1 where it is certain, and `power`, the source powers over
+`(AntennaPair, FeedPair, Ti)`, `NaN` where a scan has no such product.
 
 The priors' hyperparameters are at their type-II MAP, fit on their Laplace
 evidence by `hyper_optimizer`, an [Optimization.jl](https://docs.sciml.ai/Optimization/stable/)
 optimizer that takes a gradient and bounds (L-BFGS-B by default), until a
-Newton step would gain less than `hyper_tolerance` nats of log evidence.
+Newton step would gain less than `hyper_tolerance` nats of log evidence (5 by
+default, and 0.1 with [`MarginalizePhases`](@ref), which sets the phase's in
+its own sweeps and only the log-amplitude's this way).
 """
-Base.@kwdef struct Adhoc{M <: GainModel, G <: AbstractGauge, O} <: AbstractSolver
-    model::M = Fring.default_adhoc_model()
-    gauge::G = ZeroSumPhase()
-    hyper_optimizer::O = Fring.LBFGSB(m = 20)
-    hyper_tolerance::Float64 = 5.0
-    function Adhoc(model::M, gauge::G, hyper_optimizer::O, hyper_tolerance) where {M, G, O}
+struct Adhoc{M <: GainModel, G <: AbstractGauge, S <: AbstractSourceModel, T <: AbstractStrategy, O} <: AbstractSolver
+    model::M
+    gauge::G
+    source::S
+    strategy::T
+    hyper_optimizer::O
+    hyper_tolerance::Float64
+    function Adhoc(model::M, gauge::G, source::S, strategy::T, hyper_optimizer::O, hyper_tolerance) where {M, G, S, T, O}
         _check_solver_gauge(gauge, model)
-        return new{M, G, O}(model, gauge, hyper_optimizer, hyper_tolerance)
+        Fring._check_strategy(source, strategy)
+        Fring._check_adhoc_model(strategy, model)
+        return new{M, G, S, T, O}(model, gauge, source, strategy, hyper_optimizer, hyper_tolerance)
     end
 end
+Adhoc(;
+    strategy = MarginalizePhases(), model = Fring.default_adhoc_model(; strategy), gauge = ZeroSumPhase(),
+    source = Fring.default_source(strategy), hyper_optimizer = Fring.LBFGSB(m = 20),
+    hyper_tolerance = strategy isa MarginalizePhases ? 0.1 : 5.0,
+) = Adhoc(model, gauge, source, strategy, hyper_optimizer, hyper_tolerance)
 
 solver_gauge(s::Union{Bandpass, Adhoc}) = s.gauge
 
@@ -156,15 +189,15 @@ solver_model(s::Bandpass, spec) = _vet_model(
 
 supports_antenna_heterogeneity(::Bandpass) = true
 
-Fring.can_fit(::Adhoc, tc, geom) = Fring._fits_adhoc_track(tc)
+Fring.can_fit(s::Adhoc, tc, geom) = Fring._fits_adhoc_track(tc, s.strategy)
 Fring.validate_model(::Adhoc, model) = Fring._validate_adhoc_model(model)
 
 solver_model(s::Adhoc, spec) = _vet_model(
     s, s.model,
     "`Adhoc` fits a phase and an optional logamp `GainComponent(ConstantTerm(); Ti = PerIntegration(), " *
         "Frequency = GlobalFrequency(), Feed = SharedFeeds() or PerFeed(), prior = " *
-        "<an IIDPrior, or an OUPrior, a CARMAPrior or a RandomWalkPrior with an init along Ti>)` " *
-        "— see `default_adhoc_model`.",
+        "<an IIDPrior, or an OUPrior, a CARMAPrior or a RandomWalkPrior with an init along Ti, or for `MarginalizePhases` " *
+        "a first-order RandomWalkPrior without one>)` — see `default_adhoc_model`.",
     spec,
 )
 
@@ -204,14 +237,16 @@ function _solve_group(s::Bandpass, ctx::SolveContext, setup, group)
     length(sources) == 1 || throw(
         ArgumentError("a scan group observes several sources: $(join(sources, ", "))")
     )
-    return (; rl, wl, ti = Calibration._time_index(ctx.geom, t0), source = only(sources))
+    return (; rl, wl, ti = Calibration._time_index(ctx.geom, t0), source = String(only(sources)))
 end
 
 function solve(s::Bandpass, ctx::SolveContext)
     setup = _group_setup(s, ctx)
     results = each_group(group -> _solve_group(s, ctx, setup, group), ctx)
     isempty(results) && return (; nscans = 0)     # no scans → bandpass stays 0
-    report = Fring._solve_bandpass!(s.smoother, ctx.θ, results, setup; gauge = ctx.gauge, executor = inner_executor(ctx.exec))
+    report = Fring._solve_bandpass!(
+        s.smoother, ctx.θ, results, setup; gauge = ctx.gauge, s.source, s.strategy, executor = inner_executor(ctx.exec),
+    )
     # The solve's per-track record travels with the solution's info, so a
     # consumer can tell a measured bandpass track from a placeholder without
     # re-deriving it from the gains (where the two look identical).
@@ -228,7 +263,7 @@ _group_setup(::Adhoc, ctx::SolveContext) = (; ctx.layout, plans = Fring._adhoc_p
 
 _solve_group(s::Adhoc, ctx::SolveContext, setup, group) = Fring.adhoc_scan!(
     ctx.θ, group, ctx.geom, setup, ctx.gauge;
-    executor = inner_executor(ctx.exec), s.hyper_optimizer, s.hyper_tolerance,
+    executor = inner_executor(ctx.exec), s.source, s.strategy, s.hyper_optimizer, s.hyper_tolerance,
 )
 
 function solve(s::Adhoc, ctx::SolveContext)
@@ -237,5 +272,25 @@ function solve(s::Adhoc, ctx::SolveContext)
     isempty(results) && return (; nscans = 0)
     sort!(results; by = r -> only(lookup(r.phase, Ti)))
     priors = DimensionalData.DimStack(map(obs -> cat((r[obs] for r in results)...; dims = Ti), (; phase = :phase, logamp = :logamp)))
-    return (; nscans = length(results), priors)
+    return (; nscans = length(results), priors, _strategy_info(s.strategy, filter(r -> haskey(r, :power), results))...)
+end
+
+# What `sol.info` holds of the strategy's report over the scans it solved.
+_strategy_info(::AbstractStrategy, results) = (;)
+_strategy_info(::MarginalizePhases, results) = isempty(results) ? (;) :
+    (; resultant = cat((r.resultant for r in results)...; dims = Ti), power = _cat_scans([r.power for r in results]))
+
+# Per-scan arrays over `(AntennaPair, FeedPair, Ti)` as one over every pair either
+# axis holds in any scan, `NaN` where a scan has none.
+function _cat_scans(arrays)
+    union_of(D) = DimensionalData.Categorical(sort(unique(Iterators.flatten(lookup(A, D) for A in arrays))); order = DimensionalData.Unordered())
+    out = fill(NaN, AntennaPair(union_of(AntennaPair)), FeedPair(union_of(FeedPair)), Ti(reduce(vcat, collect.(lookup.(arrays, Ti)))))
+    k = 0
+    for A in arrays, (j, t) in pairs(lookup(A, Ti))
+        k += 1
+        for (i, f) in pairs(lookup(A, FeedPair)), (b, p) in pairs(lookup(A, AntennaPair))
+            out[AntennaPair(At(p)), FeedPair(At(f)), Ti(k)] = A[AntennaPair(b), FeedPair(i), Ti(j)]
+        end
+    end
+    return out
 end
